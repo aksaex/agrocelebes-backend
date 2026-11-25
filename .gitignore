@@ -1,3 +1,4 @@
 node_modules/
 .env
 agrocelebes-*.json
+auditlogs-backup-*.json
