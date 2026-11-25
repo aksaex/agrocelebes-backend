@@ -22,3 +22,12 @@ Ini adalah repositori inti (otak) dari sistem AgroCelebes. Backend ini bertugas 
    ```bash
    git clone [https://github.com/aksaex/agrocelebes-backend.git](https://github.com/aksaex/agrocelebes-backend.git)
    cd agrocelebes-backend
+   ```
+
+## PENTING: Index Bootstrap
+
+Model `AuditLog` menggunakan `autoIndex: false` untuk mencegah pembuatan index otomatis di production. Setelah fresh clone atau reset database, WAJIB jalankan:
+
+```bash
+node scripts/syncIndexes.js
+```

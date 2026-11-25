@@ -1,33 +1,18 @@
 const mongoose = require('mongoose');
 
 const auditLogSchema = new mongoose.Schema({
-  aktor_id: { 
-    type: mongoose.Schema.Types.ObjectId, 
-    ref: 'User',
-    required: true
-  },
-  aksi: { 
-    type: String, 
-    required: true // Contoh: 'VERIFIKASI_SATELIT', 'SETOR_DP'
-  },
-  dokumen_terkait: { 
-    type: String, 
-    required: true // Contoh: 'Escrow', 'User', 'Lelang'
-  },
-  id_dokumen: { 
-    type: mongoose.Schema.Types.ObjectId,
-    required: true
-  },
-  data_sebelum: { 
-    type: Object 
-  },
-  data_sesudah: { 
-    type: Object 
-  },
-  signature_sha256: { 
-    type: String, 
-    required: true 
-  }
-}, { timestamps: true });
+  signature_sha256: { type: String, required: true },
+  previous_hash: { type: String, required: true },
+  chain_index: { type: Number, required: true },
+  payload_hash: { type: String, required: true },
+  event_type: { type: String, required: true },
+  timestamp: { type: String, required: true },
+  actor_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  workspace_ref: { type: String },
+  payload: { type: mongoose.Schema.Types.Mixed, required: true }
+}, { timestamps: true, autoIndex: false });
+
+auditLogSchema.index({ chain_index: 1 }, { unique: true });
+auditLogSchema.index({ event_type: 1, createdAt: -1 });
 
 module.exports = mongoose.model('AuditLog', auditLogSchema);

@@ -1,44 +1,83 @@
 const express = require('express');
-const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Escrow = require('../models/Escrow');
 const User = require('../models/User');
 const Lelang = require('../models/Lelang');
-const AuditLog = require('../models/AuditLog');
+const ledger = require('../services/ledger.service');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
 
 const router = express.Router();
+
+const MAX_TRANSACTION_ATTEMPTS = 3;
+
+function getTopologyType() {
+  if (mongoose.connection.readyState !== 1) return null;
+  const client = mongoose.connection.getClient();
+  return client.topology && client.topology.description
+    ? client.topology.description.type
+    : null;
+}
+
+function isChainIndexDuplicate(error) {
+  if (error.code !== 11000) return false;
+  if (error.keyPattern) {
+    return Object.prototype.hasOwnProperty.call(error.keyPattern, 'chain_index');
+  }
+  if (error.keyValue) {
+    return Object.prototype.hasOwnProperty.call(error.keyValue, 'chain_index');
+  }
+  return typeof error.message === 'string' && error.message.includes('chain_index');
+}
+
+async function withBusinessTransaction(operation) {
+  const topologyType = getTopologyType();
+  if (topologyType !== 'ReplicaSetWithPrimary' && topologyType !== 'Sharded') {
+    return operation(null);
+  }
+
+  for (let attempt = 1; attempt <= MAX_TRANSACTION_ATTEMPTS; attempt += 1) {
+    const session = await mongoose.connection.startSession();
+    try {
+      let result;
+      await session.withTransaction(async () => {
+        result = await operation(session);
+      });
+      return result;
+    } catch (error) {
+      if (!isChainIndexDuplicate(error) || attempt === MAX_TRANSACTION_ATTEMPTS) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    } finally {
+      await session.endSession();
+    }
+  }
+
+  throw new Error('Escrow transaction failed without a result.');
+}
+
+function findById(Model, id, session) {
+  const query = Model.findById(id);
+  return session ? query.session(session) : query;
+}
+
+async function createDocument(Model, data, session) {
+  if (!session) {
+    return Model.create(data);
+  }
+  const [document] = await Model.create([data], { session });
+  return document;
+}
+
+function saveDocument(document, session) {
+  return session ? document.save({ session }) : document.save();
+}
 
 const withUsers = (query) => query
   .populate('petani_id', 'nama role koordinat_lokasi profil_lahan')
   .populate('kud_id', 'nama role nama_perusahaan')
   .populate('pabrik_id', 'nama role nama_perusahaan')
   .populate('kios_id', 'nama role nama_perusahaan');
-
-// ==========================================
-// 🛡️ FUNGSI HELPER: IMMUTABLE AUDIT TRAIL
-// ==========================================
-const catatAudit = async (aktorId, aksi, namaDokumen, idDokumen, oldData, newData) => {
-  try {
-    // 1. Bangun string data untuk di-hash
-    const dataString = `${aktorId}-${aksi}-${idDokumen}-${JSON.stringify(newData)}-${Date.now()}`;
-    
-    // 2. Hasilkan SHA-256 secara manual di sini
-    const signature = crypto.createHash('sha256').update(dataString).digest('hex');
-
-    // 3. Simpan ke database beserta signature-nya
-    await AuditLog.create({
-      aktor_id: aktorId,
-      aksi: aksi,
-      dokumen_terkait: namaDokumen,
-      id_dokumen: idDokumen,
-      data_sebelum: oldData || {},
-      data_sesudah: newData || {},
-      signature_sha256: signature
-    });
-  } catch (err) {
-    console.error('Gagal mencatat audit trail (SHA-256):', err.message);
-  }
-};
 
 // ==========================================
 // 🌟 RUTE: AMBIL KONTRAK AKTIF PETANI
@@ -57,48 +96,64 @@ router.get('/petani-aktif', verifikasiToken, authorizeRoles('petani', 'admin'), 
 // ==========================================
 router.post('/ajukan-pinjaman', verifikasiToken, authorizeRoles('petani', 'admin'), async (req, res) => {
   try {
-    const petani = await User.findById(req.user.id);
-    const luas = petani.profil_lahan?.luas_lahan_ha || 1;
-    const targetTonase = luas * 5; 
-    const hargaPerTon = 7200000;  
-    const totalNilaiKontrak = targetTonase * hargaPerTon;
+    let kontrakBaru;
+    let lelangAktif;
+    await withBusinessTransaction(async session => {
+      const petaniQuery = User.findById(req.user.id);
+      const petani = session ? await petaniQuery.session(session) : await petaniQuery;
+      const luas = petani.profil_lahan?.luas_lahan_ha || 1;
+      const targetTonase = luas * 5;
+      const hargaPerTon = 7200000;
+      const totalNilaiKontrak = targetTonase * hargaPerTon;
 
-    // 1. Buat Kontrak Escrow Petani
-    const kontrakBaru = await Escrow.create({
-      petani_id: req.user.id,
-      komoditas: 'Gabah Premium Demo',
-      tonase: targetTonase,
-      nilai_kontrak: totalNilaiKontrak,
-      status: 'pending',
-      catatan: `Kontrak diajukan untuk lahan ${luas} Ha.`
-    });
-
-    // 2. 🤖 MESIN MATCHMAKING: AUTO-AGREGASI LELANG B2B
-    const defaultKud = await User.findOne({ role: 'kud' }); 
-    
-    let lelangAktif = await Lelang.findOne({ status: 'open', komoditas: 'Gabah Premium Demo' });
-    
-    if (!lelangAktif && defaultKud) {
-      lelangAktif = await Lelang.create({
-        kud_id: defaultKud._id,
+      kontrakBaru = await createDocument(Escrow, {
+        petani_id: req.user.id,
         komoditas: 'Gabah Premium Demo',
-        tonase_target: 30, // Kuota minimum industri
-        tonase_terkumpul: targetTonase,
-        petani_tergabung: [req.user.id]
-      });
-    } else if (lelangAktif) {
-      lelangAktif.tonase_terkumpul += targetTonase;
-      if (!lelangAktif.petani_tergabung.includes(req.user.id)) {
-        lelangAktif.petani_tergabung.push(req.user.id);
-      }
-      if (lelangAktif.tonase_terkumpul >= lelangAktif.tonase_target) {
-        lelangAktif.status = 'closed'; // Siap di-bid oleh Pabrik
-      }
-      await lelangAktif.save();
-    }
+        tonase: targetTonase,
+        nilai_kontrak: totalNilaiKontrak,
+        status: 'pending',
+        catatan: `Kontrak diajukan untuk lahan ${luas} Ha.`
+      }, session);
 
-    // 3. Catat Audit Log Anti-Manipulasi
-    await catatAudit(req.user.id, 'AJUKAN_PINJAMAN_DAN_AGREGASI', 'Escrow', kontrakBaru._id, null, kontrakBaru.toObject());
+      const defaultKudQuery = User.findOne({ role: 'kud' });
+      const defaultKud = session
+        ? await defaultKudQuery.session(session)
+        : await defaultKudQuery;
+
+      const lelangQuery = Lelang.findOne({ status: 'open', komoditas: 'Gabah Premium Demo' });
+      lelangAktif = session ? await lelangQuery.session(session) : await lelangQuery;
+
+      if (!lelangAktif && defaultKud) {
+        lelangAktif = await createDocument(Lelang, {
+          kud_id: defaultKud._id,
+          komoditas: 'Gabah Premium Demo',
+          tonase_target: 30,
+          tonase_terkumpul: targetTonase,
+          petani_tergabung: [req.user.id]
+        }, session);
+      } else if (lelangAktif) {
+        lelangAktif.tonase_terkumpul += targetTonase;
+        if (!lelangAktif.petani_tergabung.includes(req.user.id)) {
+          lelangAktif.petani_tergabung.push(req.user.id);
+        }
+        if (lelangAktif.tonase_terkumpul >= lelangAktif.tonase_target) {
+          lelangAktif.status = 'closed';
+        }
+        await saveDocument(lelangAktif, session);
+      }
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_APPLICATION_SUBMITTED',
+        payload: {
+          escrow_id: String(kontrakBaru._id),
+          komoditas: kontrakBaru.komoditas,
+          tonase: kontrakBaru.tonase,
+          nilai_kontrak: kontrakBaru.nilai_kontrak
+        },
+        actorId: req.user.id,
+        session
+      });
+    });
 
     res.status(201).json({ 
       kontrak: kontrakBaru, 
@@ -146,26 +201,35 @@ router.get('/agregasi/tonase', verifikasiToken, authorizeRoles('kud', 'pabrik', 
 // ==========================================
 router.put('/:id/verify-land', verifikasiToken, authorizeRoles('kud', 'admin'), async (req, res) => {
   try {
-    const doc = await Escrow.findById(req.params.id);
-    if (!doc) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    const result = await withBusinessTransaction(async session => {
+      const doc = await findById(Escrow, req.params.id, session);
+      if (!doc) return { status: 404 };
 
-    const oldData = doc.toObject();
-    if (req.user.role === 'kud') doc.kud_id = req.user.id;
-    
-    // Status bergerak maju
-    doc.status = 'verifikasi_lahan';
-    
-    // 🏦 TRIGGER SIMULASI BPD: Generate Virtual Account Otomatis
-    // Menggunakan prefix 8888 (Simulasi BPD Sulselbar)
-    doc.virtual_account = `8888${Math.floor(10000000 + Math.random() * 90000000)}`;
-    doc.catatan = `Lahan diverifikasi. Menunggu DP Pabrik via VA BPD: ${doc.virtual_account}`;
-    
-    await doc.save();
-    
-    // Kunci aksi dengan SHA-256
-    await catatAudit(req.user.id, 'VERIFIKASI_LAHAN_&_CREATE_VA', 'Escrow', doc._id, oldData, doc.toObject());
-    
-    res.json(doc);
+      const previousStatus = doc.status;
+      if (req.user.role === 'kud') doc.kud_id = req.user.id;
+      doc.status = 'verifikasi_lahan';
+      doc.virtual_account = `8888${Math.floor(10000000 + Math.random() * 90000000)}`;
+      doc.catatan = `Lahan diverifikasi. Menunggu DP Pabrik via VA BPD: ${doc.virtual_account}`;
+      await saveDocument(doc, session);
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_LAND_VERIFIED',
+        payload: {
+          escrow_id: String(doc._id),
+          previous_status: previousStatus,
+          status: doc.status,
+          virtual_account: doc.virtual_account
+        },
+        actorId: req.user.id,
+        session
+      });
+      return { doc };
+    });
+
+    if (result.status === 404) {
+      return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    }
+    res.json(result.doc);
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal verifikasi lahan', error: error.message });
   }
@@ -176,35 +240,39 @@ router.put('/:id/verify-land', verifikasiToken, authorizeRoles('kud', 'admin'), 
 // ==========================================
 router.put('/:id/lock-dp', verifikasiToken, authorizeRoles('pabrik', 'admin'), async (req, res) => {
   try {
-    const escrowId = req.params.id;
-    const escrow = await Escrow.findById(escrowId);
-    
-    if (!escrow) {
-        return res.status(404).json({ pesan: 'Kontrak tidak ditemukan.' });
-    }
-    
-    // Pastikan status kontrak sudah diverifikasi satelit sebelum bisa di-DP
-    if (escrow.status !== 'verifikasi_lahan') {
-        return res.status(400).json({ pesan: 'Kontrak belum divalidasi satelit atau sudah diproses.' });
-    }
+    const result = await withBusinessTransaction(async session => {
+      const escrow = await findById(Escrow, req.params.id, session);
+      if (!escrow) return { status: 404 };
+      if (escrow.status !== 'verifikasi_lahan') return { status: 400 };
 
-    const oldData = escrow.toObject();
-
-    // Catat ID Pabrik yang mengambil kontrak
-    if (req.user.role === 'pabrik') {
+      const previousStatus = escrow.status;
+      if (req.user.role === 'pabrik') {
         escrow.pabrik_id = req.user.id;
+      }
+      escrow.status = 'dp_locked';
+      escrow.catatan = 'Kontrak diambil offtaker. DP sedang diproses atau telah dibayarkan.';
+      await saveDocument(escrow, session);
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_DP_LOCKED',
+        payload: {
+          escrow_id: String(escrow._id),
+          previous_status: previousStatus,
+          status: escrow.status
+        },
+        actorId: req.user.id,
+        session
+      });
+      return { escrow };
+    });
+
+    if (result.status === 404) {
+      return res.status(404).json({ pesan: 'Kontrak tidak ditemukan.' });
     }
-
-    // Ubah status menjadi dp_locked
-    escrow.status = 'dp_locked';
-    escrow.catatan = 'Kontrak diambil offtaker. DP sedang diproses atau telah dibayarkan.';
-    
-    await escrow.save();
-    
-    // Kunci aksi dengan SHA-256
-    await catatAudit(req.user.id, 'LOCK_KONTRAK_DP', 'Escrow', escrow._id, oldData, escrow.toObject());
-
-    res.json({ pesan: 'Kontrak berhasil diambil dan DP dikunci.', escrow });
+    if (result.status === 400) {
+      return res.status(400).json({ pesan: 'Kontrak belum divalidasi satelit atau sudah diproses.' });
+    }
+    res.json({ pesan: 'Kontrak berhasil diambil dan DP dikunci.', escrow: result.escrow });
   } catch (error) {
     console.error("Error saat lock-dp:", error);
     res.status(500).json({ pesan: 'Terjadi kesalahan pada server backend.' });
@@ -216,18 +284,29 @@ router.put('/:id/lock-dp', verifikasiToken, authorizeRoles('pabrik', 'admin'), a
 // ==========================================
 router.put('/:id/pay-dp', verifikasiToken, authorizeRoles('pabrik', 'admin'), async (req, res) => {
   try {
-    const doc = await Escrow.findById(req.params.id);
-    if (!doc) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    const result = await withBusinessTransaction(async session => {
+      const doc = await findById(Escrow, req.params.id, session);
+      if (!doc) return null;
 
-    const oldData = doc.toObject();
-    if (req.user.role === 'pabrik') doc.pabrik_id = req.user.id;
-    doc.status = 'dp_locked';
-    
-    await doc.save();
-    
-    await catatAudit(req.user.id, 'PABRIK_SETOR_DP', 'Escrow', doc._id, oldData, doc.toObject());
-    
-    res.json(doc);
+      const previousStatus = doc.status;
+      if (req.user.role === 'pabrik') doc.pabrik_id = req.user.id;
+      doc.status = 'dp_locked';
+      await saveDocument(doc, session);
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_DP_PAID',
+        payload: {
+          escrow_id: String(doc._id),
+          previous_status: previousStatus,
+          status: doc.status
+        },
+        actorId: req.user.id,
+        session
+      });
+      return doc;
+    });
+    if (!result) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    res.json(result);
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal memproses DP', error: error.message });
   }
@@ -238,18 +317,29 @@ router.put('/:id/pay-dp', verifikasiToken, authorizeRoles('pabrik', 'admin'), as
 // ==========================================
 router.put('/:id/deliver-fertilizer', verifikasiToken, authorizeRoles('kios', 'admin'), async (req, res) => {
   try {
-    const doc = await Escrow.findById(req.params.id);
-    if (!doc) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    const result = await withBusinessTransaction(async session => {
+      const doc = await findById(Escrow, req.params.id, session);
+      if (!doc) return null;
 
-    const oldData = doc.toObject();
-    if (req.user.role === 'kios') doc.kios_id = req.user.id;
-    doc.status = 'pupuk_diserahkan';
-    
-    await doc.save();
-    
-    await catatAudit(req.user.id, 'KIOS_SERAHKAN_PUPUK', 'Escrow', doc._id, oldData, doc.toObject());
-    
-    res.json(doc);
+      const previousStatus = doc.status;
+      if (req.user.role === 'kios') doc.kios_id = req.user.id;
+      doc.status = 'pupuk_diserahkan';
+      await saveDocument(doc, session);
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_FERTILIZER_DELIVERED',
+        payload: {
+          escrow_id: String(doc._id),
+          previous_status: previousStatus,
+          status: doc.status
+        },
+        actorId: req.user.id,
+        session
+      });
+      return doc;
+    });
+    if (!result) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    res.json(result);
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal serah pupuk', error: error.message });
   }
@@ -260,17 +350,28 @@ router.put('/:id/deliver-fertilizer', verifikasiToken, authorizeRoles('kios', 'a
 // ==========================================
 router.put('/:id/complete', verifikasiToken, authorizeRoles('petani', 'admin'), async (req, res) => {
   try {
-    const doc = await Escrow.findById(req.params.id);
-    if (!doc) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    const result = await withBusinessTransaction(async session => {
+      const doc = await findById(Escrow, req.params.id, session);
+      if (!doc) return null;
 
-    const oldData = doc.toObject();
-    doc.status = 'selesai';
-    
-    await doc.save();
-    
-    await catatAudit(req.user.id, 'KONTRAK_SELESAI', 'Escrow', doc._id, oldData, doc.toObject());
-    
-    res.json(doc);
+      const previousStatus = doc.status;
+      doc.status = 'selesai';
+      await saveDocument(doc, session);
+
+      await ledger.appendAuditLog({
+        eventType: 'ESCROW_COMPLETED',
+        payload: {
+          escrow_id: String(doc._id),
+          previous_status: previousStatus,
+          status: doc.status
+        },
+        actorId: req.user.id,
+        session
+      });
+      return doc;
+    });
+    if (!result) return res.status(404).json({ pesan: 'Data tidak ditemukan' });
+    res.json(result);
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal menutup kontrak', error: error.message });
   }

@@ -1,7 +1,7 @@
 const express = require('express');
-const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Escrow = require('../models/Escrow');
-const AuditLog = require('../models/AuditLog'); // Menggunakan sistem audit yang baru kita buat
+const ledger = require('../services/ledger.service');
 
 const router = express.Router();
 
@@ -36,15 +36,21 @@ router.post('/va/create', async (req, res) => {
 // Dalam skenario asli, rute ini dipanggil oleh Server Bank BPD, bukan oleh aplikasi kita.
 router.post('/webhook/dp-received', async (req, res) => {
   try {
-    const { virtual_account, nominal_dibayar, signature } = req.body;
+    const { escrow_id, virtual_account, nominal_dibayar, signature } = req.body;
 
-    // Cari kontrak berdasarkan VA
-    const kontrak = await Escrow.findOne({ virtual_account: virtual_account });
+    if (escrow_id !== undefined && !mongoose.isValidObjectId(escrow_id)) {
+      return res.status(400).json({ error: 'ID escrow tidak valid' });
+    }
+
+    const kontrak = await Escrow.findOne({ virtual_account });
     if (!kontrak) {
       return res.status(404).json({ error: 'Virtual Account tidak ditemukan di sistem' });
     }
+    if (escrow_id && String(kontrak._id) !== String(escrow_id)) {
+      return res.status(404).json({ error: 'Escrow tidak cocok dengan Virtual Account' });
+    }
 
-    const oldData = kontrak.toObject();
+    const previousStatus = kontrak.status;
 
     // Ubah status escrow karena uang DP sudah masuk ke bank (Credit Enhancer Aktif)
     kontrak.status = 'dp_locked';
@@ -52,13 +58,16 @@ router.post('/webhook/dp-received', async (req, res) => {
     await kontrak.save();
 
     // Kunci riwayat transaksi ini ke dalam Audit Trail SHA-256
-    await AuditLog.create({
-      aktor_id: kontrak.pabrik_id || kontrak.petani_id, // Fallback ID
-      aksi: 'WEBHOOK_BPD_DP_DITERIMA',
-      dokumen_terkait: 'Escrow',
-      id_dokumen: kontrak._id,
-      data_sebelum: oldData,
-      data_sesudah: kontrak.toObject()
+    await ledger.appendAuditLog({
+      eventType: 'BANK_WEBHOOK',
+      payload: {
+        escrow_id: String(kontrak._id),
+        virtual_account,
+        nominal_dibayar,
+        previous_status: previousStatus,
+        status: kontrak.status
+      },
+      actorId: kontrak.pabrik_id || kontrak.petani_id
     });
 
     res.json({ 

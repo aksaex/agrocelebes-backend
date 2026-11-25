@@ -88,6 +88,8 @@ app.use('/api/admin', require('./routes/admin'));
 app.use('/api/weather', require('./routes/weather'));
 app.use('/api/jurnal', require('./routes/jurnal'));
 app.use('/api/escrow', require('./routes/escrow'));
+app.use('/api/banding', require('./routes/banding'));
+app.use('/api/audit', require('./routes/audit'));
 app.use('/api/satellite', require('./routes/satellite'));
 app.use('/api/bank', require('./routes/bank'));
 
