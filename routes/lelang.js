@@ -1,14 +1,19 @@
 const express = require('express');
 const Lelang = require('../models/Lelang');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
+const { workspaceFilter } = require('../utils/workspace');
 
 const router = express.Router();
 
 // 1. AMBIL DAFTAR LELANG TERBUKA (UNTUK PABRIK)
 router.get('/', verifikasiToken, authorizeRoles('pabrik', 'kud', 'admin'), async (req, res) => {
   try {
-    const daftarLelang = await Lelang.find({ status: 'open' })
-      .populate('kud_id', 'nama_perusahaan nama')
+    const daftarLelang = await Lelang.find(workspaceFilter(req, { status: 'open' }))
+      .populate({
+        path: 'kud_id',
+        select: 'nama_perusahaan nama',
+        ...(req.isAdmin ? {} : { match: { workspace_id: req.workspaceId } })
+      })
       .sort({ createdAt: -1 });
     res.json(daftarLelang);
   } catch (error) {
@@ -19,7 +24,7 @@ router.get('/', verifikasiToken, authorizeRoles('pabrik', 'kud', 'admin'), async
 // 2. PABRIK MENGAJUKAN PENAWARAN HARGA (BIDDING)
 router.post('/:id/bid', verifikasiToken, authorizeRoles('pabrik', 'admin'), async (req, res) => {
   try {
-    const lelang = await Lelang.findById(req.params.id);
+    const lelang = await Lelang.findOne(workspaceFilter(req, { _id: req.params.id }));
     if (!lelang) return res.status(404).json({ pesan: 'Lelang tidak ditemukan atau sudah ditutup' });
 
     const { harga_per_ton } = req.body;

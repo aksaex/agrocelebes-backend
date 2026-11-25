@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const bandingKudSchema = new mongoose.Schema({
+  workspace_id: { type: String, required: true },
   kud_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   petani_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   escrow_id: { type: mongoose.Schema.Types.ObjectId, ref: 'Escrow', required: true },

@@ -78,7 +78,7 @@ test('parallel appends retry duplicate indexes and persist a gapless chain', asy
       eventType: 'PARALLEL_TEST',
       payload: { index },
       actorId,
-      workspaceRef: 'workspace-1'
+      workspaceId: 'workspace-1'
     })
   ));
 
@@ -99,13 +99,13 @@ test('canonical payloads with different key order produce the same payload hash'
     eventType: 'CANONICAL_TEST',
     payload: { a: 1, b: 2 },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
   await appendAuditLog({
     eventType: 'CANONICAL_TEST',
     payload: { b: 2, a: 1 },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
 
   assert.equal(documents[0].payload_hash, documents[1].payload_hash);
@@ -126,13 +126,13 @@ test('canonical serialization sorts nested object keys and preserves array order
     eventType: 'NESTED_CANONICAL_TEST',
     payload: { nested: { z: 1, a: 2 }, items: [{ y: 1, x: 2 }, 3] },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
   await appendAuditLog({
     eventType: 'NESTED_CANONICAL_TEST',
     payload: { items: [{ x: 2, y: 1 }, 3], nested: { a: 2, z: 1 } },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
 
   assert.equal(documents[0].payload_hash, documents[1].payload_hash);
@@ -154,7 +154,7 @@ test('append retries at most three times for duplicate chain indexes', async t =
       eventType: 'RETRY_EXHAUSTION_TEST',
       payload: {},
       actorId: new mongoose.Types.ObjectId(),
-      workspaceRef: 'workspace-1'
+      workspaceId: 'workspace-1'
     }),
     {
       code: 11000,
@@ -173,13 +173,13 @@ test('verifyChain validates stored hashes and reports the first broken record', 
     eventType: 'VERIFY_TEST',
     payload: { index: 0 },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
   await appendAuditLog({
     eventType: 'VERIFY_TEST',
     payload: { index: 1 },
     actorId,
-    workspaceRef: 'workspace-1'
+    workspaceId: 'workspace-1'
   });
 
   assert.deepEqual(await verifyChain({ fromIndex: 0, toIndex: 1 }), {

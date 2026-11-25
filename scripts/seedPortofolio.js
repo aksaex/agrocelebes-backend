@@ -16,6 +16,7 @@ require('dotenv').config({ path: __dirname + '/../.env' }); // Mengarahkan ke ro
 const mongoose = require('mongoose');
 
 const User = require('../models/User'); // Pastikan path ini sesuai
+const { DEFAULT_WORKSPACE_ID } = require('../utils/workspace');
 
 // ---------------------------------------------------------------------
 // REFERENSI HARGA RIIL (Sulawesi Selatan)
@@ -137,6 +138,7 @@ const main = async () => {
       { _id: petani._id },
       {
         $set: {
+          workspace_id: DEFAULT_WORKSPACE_ID,
           lama_berusaha_tani: lamaBertani,
           riwayat_panen: riwayatPanen,
           catatan_keuangan: catatanKeuangan

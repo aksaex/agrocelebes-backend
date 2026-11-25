@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const { normalizeRole } = require('../utils/roles');
+const tenantContext = require('./tenantContext');
 
 const ambilToken = (req) => {
   const cookieToken = req.cookies && req.cookies.token;
@@ -20,8 +21,12 @@ const verifikasiToken = (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = { ...decoded, role: normalizeRole(decoded.role) }; // Berisi { id, role }
-    next();
+    req.user = {
+      ...decoded,
+      role: normalizeRole(decoded.role),
+      workspace_id: decoded.workspace_id || null
+    };
+    tenantContext(req, res, next);
   } catch (error) {
     res.status(403).json({ pesan: 'Token tidak valid.' });
   }

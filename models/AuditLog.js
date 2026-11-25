@@ -8,7 +8,7 @@ const auditLogSchema = new mongoose.Schema({
   event_type: { type: String, required: true },
   timestamp: { type: String, required: true },
   actor_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-  workspace_ref: { type: String },
+  workspace_id: { type: String, required: true },
   payload: { type: mongoose.Schema.Types.Mixed, required: true }
 }, { timestamps: true, autoIndex: false });
 

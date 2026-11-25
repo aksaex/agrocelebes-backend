@@ -2,23 +2,29 @@ const express = require('express');
 const mongoose = require('mongoose');
 const Escrow = require('../models/Escrow');
 const ledger = require('../services/ledger.service');
+const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
+const { workspaceFilter } = require('../utils/workspace');
 
 const router = express.Router();
 
 // 1. ENDPOINT SIMULASI (BPD SULSELBAR): Menerbitkan Virtual Account (VA)
-router.post('/va/create', async (req, res) => {
+router.post('/va/create', verifikasiToken, authorizeRoles('pabrik', 'admin'), async (req, res) => {
   try {
     const { escrow_id, jumlah_tagihan } = req.body;
-    
+    if (!mongoose.isValidObjectId(escrow_id)) {
+      return res.status(400).json({ pesan: 'ID escrow tidak valid.' });
+    }
+
     // Format VA BPD Sulselbar (Kode Prefix Institusi 8888 + Random 8 Digit)
     const vaNumber = `8888${Math.floor(10000000 + Math.random() * 90000000)}`;
     
     // Update data kontrak dengan nomor VA
-    const kontrak = await Escrow.findByIdAndUpdate(
-      escrow_id, 
+    const kontrak = await Escrow.findOneAndUpdate(
+      workspaceFilter(req, { _id: escrow_id }),
       { virtual_account: vaNumber }, 
-      { new: true }
+      { returnDocument: 'after' }
     );
+    if (!kontrak) return res.status(404).json({ pesan: 'Escrow tidak ditemukan.' });
 
     res.json({ 
       bank: 'BPD Sulselbar', 
@@ -67,7 +73,8 @@ router.post('/webhook/dp-received', async (req, res) => {
         previous_status: previousStatus,
         status: kontrak.status
       },
-      actorId: kontrak.pabrik_id || kontrak.petani_id
+      actorId: kontrak.pabrik_id || kontrak.petani_id,
+      workspaceId: kontrak.workspace_id
     });
 
     res.json({ 

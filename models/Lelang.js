@@ -1,6 +1,10 @@
 const mongoose = require('mongoose');
 
 const lelangSchema = new mongoose.Schema({
+  workspace_id: {
+    type: String,
+    required: true
+  },
   kud_id: { 
     type: mongoose.Schema.Types.ObjectId, 
     ref: 'User', 

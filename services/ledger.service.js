@@ -92,7 +92,7 @@ function isChainIndexDuplicate(error) {
   return typeof error.message === 'string' && error.message.includes('chain_index');
 }
 
-async function insertAuditLog({ eventType, payload, actorId, workspaceRef }, session) {
+async function insertAuditLog({ eventType, payload, actorId, workspaceId }, session) {
   let lastQuery = AuditLog.findOne();
   lastQuery = lastQuery.sort({ chain_index: -1 });
   if (session) {
@@ -118,7 +118,7 @@ async function insertAuditLog({ eventType, payload, actorId, workspaceRef }, ses
     event_type: eventType,
     timestamp: timestampIso,
     actor_id: actorId,
-    workspace_ref: workspaceRef,
+    workspace_id: workspaceId,
     payload
   }], session ? { session } : undefined);
 
@@ -142,7 +142,7 @@ async function appendAttempt(input, useTransaction) {
   }
 }
 
-async function appendAuditLog({ eventType, payload, actorId, workspaceRef, session }) {
+async function appendAuditLog({ eventType, payload, actorId, workspaceId, session }) {
   if (typeof eventType !== 'string' || eventType.length === 0) {
     throw new TypeError('AuditLog eventType must be a non-empty string.');
   }
@@ -151,7 +151,11 @@ async function appendAuditLog({ eventType, payload, actorId, workspaceRef, sessi
     throw new TypeError('AuditLog payload is required.');
   }
 
-  const input = { eventType, payload, actorId, workspaceRef };
+  if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
+    throw new TypeError('AuditLog workspaceId must be a non-empty string.');
+  }
+
+  const input = { eventType, payload, actorId, workspaceId };
   if (session) {
     return insertAuditLog(input, session);
   }

@@ -3,11 +3,12 @@ const router = express.Router();
 const mongoose = require('mongoose'); // 👈 1. WAJIB TAMBAHKAN INI
 const User = mongoose.models.User || require('../models/User'); 
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
+const { workspaceFilter } = require('../utils/workspace');
 
 // [GET] /api/user/profile -> Dipanggil saat refresh halaman untuk menarik data dari MongoDB
 router.get('/profile', verifikasiToken, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('-password');
+    const user = await User.findOne(workspaceFilter(req, { _id: req.user.id })).select('-password');
     if (!user) return res.status(404).json({ pesan: 'Data petani tidak ditemukan' });
     res.json(user);
   } catch (error) {
@@ -25,8 +26,8 @@ router.post('/geotag', verifikasiToken, authorizeRoles('petani', 'admin'), async
     }
     
     // Perbarui koordinat dan set status menjadi 'belum diverifikasi' untuk diaudit satelit KUD
-    const userDiperbarui = await User.findByIdAndUpdate(
-      req.user.id,
+    const userDiperbarui = await User.findOneAndUpdate(
+      workspaceFilter(req, { _id: req.user.id }),
       {
         koordinat_lokasi: { lat, lng },
         'profil_lahan.status_lahan': 'belum diverifikasi'
@@ -48,7 +49,7 @@ router.post('/geotag', verifikasiToken, authorizeRoles('petani', 'admin'), async
 router.get('/petani-list', verifikasiToken, authorizeRoles('kud', 'admin'), async (req, res) => {
   try {
     // Mengambil semua user dengan role petani (kecuali passwordnya)
-    const paraPetani = await User.find({ role: 'petani' })
+    const paraPetani = await User.find(workspaceFilter(req, { role: 'petani' }))
       .select('-password')
       .sort({ createdAt: -1 }); // Urutkan dari yang terbaru
       
@@ -65,12 +66,15 @@ router.put('/verifikasi-lahan/:id', verifikasiToken, authorizeRoles('kud', 'admi
   try {
     const petaniId = req.params.id;
     // Ubah status lahan menjadi terverifikasi
-    const userDiperbarui = await User.findByIdAndUpdate(
-      petaniId,
+    const userDiperbarui = await User.findOneAndUpdate(
+      workspaceFilter(req, { _id: petaniId, role: 'petani' }),
       { 'profil_lahan.status_lahan': 'terverifikasi' },
       { returnDocument: 'after' }
     ).select('-password');
 
+    if (!userDiperbarui) {
+      return res.status(404).json({ pesan: 'Data petani tidak ditemukan.' });
+    }
     res.json({ pesan: 'Lahan berhasil diverifikasi satelit', user: userDiperbarui });
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal memverifikasi lahan', error: error.message });
@@ -90,7 +94,7 @@ router.get('/petani/:id', verifikasiToken, authorizeRoles('kud', 'admin', 'pabri
       return res.status(400).json({ pesan: 'ID Petani tidak valid.' });
     }
 
-    const petani = await User.findOne({ _id: id, role: 'petani' }).select('-password');
+    const petani = await User.findOne(workspaceFilter(req, { _id: id, role: 'petani' })).select('-password');
     if (!petani) {
       return res.status(404).json({ pesan: 'Data petani tidak ditemukan.' });
     }

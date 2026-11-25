@@ -31,7 +31,8 @@ describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
       appendAuditLog({
         eventType: 'INTEGRATION_PARALLEL',
         payload: { index },
-        actorId
+        actorId,
+        workspaceId: 'KOPDES_LAWALLU'
       })
     ));
 
@@ -47,7 +48,8 @@ describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
       appendAuditLog({
         eventType: 'INTEGRATION_TAMPER',
         payload: { index },
-        actorId
+        actorId,
+        workspaceId: 'KOPDES_LAWALLU'
       })
     ));
 
@@ -65,14 +67,16 @@ describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
         appendAuditLog({
           eventType: 'INTEGRATION_BATCH_A',
           payload: { index },
-          actorId
+          actorId,
+          workspaceId: 'KOPDES_LAWALLU'
         })
       )),
       Promise.all(Array.from({ length: 5 }, (_, index) =>
         appendAuditLog({
           eventType: 'INTEGRATION_BATCH_B',
           payload: { index },
-          actorId
+          actorId,
+          workspaceId: 'KOPDES_LAWALLU'
         })
       ))
     ]);

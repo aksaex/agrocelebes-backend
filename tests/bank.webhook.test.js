@@ -52,6 +52,7 @@ describe('Bank webhook MongoDB integration', { skip: !process.env.MONGO_URI }, (
   it('records a valid webhook in the audit chain', async () => {
     virtualAccount = `TEST-${crypto.randomUUID()}`;
     const escrow = await Escrow.create({
+      workspace_id: 'KOPDES_LAWALLU',
       petani_id: new mongoose.Types.ObjectId(),
       komoditas: 'Webhook integration test',
       tonase: 1,

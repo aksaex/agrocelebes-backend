@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const escrowSchema = new mongoose.Schema({
+  workspace_id: { type: String, required: true },
   petani_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   
   // Dibuat required: false karena akan diisi saat kontrak berjalan (lifecycle)

@@ -4,6 +4,7 @@ const BandingKud = require('../models/BandingKud');
 const Escrow = require('../models/Escrow');
 const ledger = require('../services/ledger.service');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
+const { workspaceFilter } = require('../utils/workspace');
 
 const router = express.Router();
 
@@ -44,7 +45,7 @@ router.post('/', verifikasiToken, authorizeRoles('kud', 'petani'), async (req, r
       return res.status(400).json({ pesan: 'Data banding atau koordinat tidak valid.' });
     }
 
-    const escrow = await Escrow.findById(escrow_id);
+    const escrow = await Escrow.findOne(workspaceFilter(req, { _id: escrow_id }));
     if (!escrow) {
       return res.status(404).json({ pesan: 'Escrow tidak ditemukan.' });
     }
@@ -53,6 +54,7 @@ router.post('/', verifikasiToken, authorizeRoles('kud', 'petani'), async (req, r
     }
 
     const banding = await BandingKud.create({
+      workspace_id: req.workspaceId,
       kud_id: escrow.kud_id,
       petani_id: escrow.petani_id,
       escrow_id: escrow._id,
@@ -68,7 +70,8 @@ router.post('/', verifikasiToken, authorizeRoles('kud', 'petani'), async (req, r
         banding_id: String(banding._id),
         escrow_id: String(escrow._id)
       },
-      actorId: req.user.id
+      actorId: req.user.id,
+      workspaceId: req.workspaceId
     });
 
     res.status(201).json(banding);
@@ -87,7 +90,7 @@ router.get(
         return res.status(400).json({ pesan: 'ID escrow tidak valid.' });
       }
 
-      const escrow = await Escrow.findById(req.params.escrow_id);
+      const escrow = await Escrow.findOne(workspaceFilter(req, { _id: req.params.escrow_id }));
       if (!escrow) {
         return res.status(404).json({ pesan: 'Escrow tidak ditemukan.' });
       }
@@ -95,7 +98,7 @@ router.get(
         return res.status(403).json({ pesan: 'Anda tidak berwenang melihat banding escrow ini.' });
       }
 
-      const bandings = await BandingKud.find({ escrow_id: escrow._id })
+      const bandings = await BandingKud.find(workspaceFilter(req, { escrow_id: escrow._id }))
         .sort({ createdAt: -1 })
         .lean();
       res.json(bandings);

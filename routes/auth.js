@@ -6,6 +6,7 @@ const User = mongoose.models.User || require('../models/User');
 const { verifikasiToken } = require('../middleware/authMiddleware');
 const sendEmail = require('../utils/sendEmail'); 
 const { normalizeRole, isValidRole } = require('../utils/roles');
+const { DEFAULT_WORKSPACE_ID, workspaceFilter } = require('../utils/workspace');
 
 // --- 1. IMPORT RATE LIMITER ---
 const rateLimit = require('express-rate-limit'); 
@@ -126,7 +127,8 @@ router.post('/register', registerLimiter, async (req, res) => {
       alamat,
       nama_perusahaan: normalizedRole === 'petani' ? '' : nama_perusahaan,
       koordinat_lokasi,
-      profil_lahan
+      profil_lahan,
+      workspace_id: DEFAULT_WORKSPACE_ID
     });
 
     await newUser.save();
@@ -155,7 +157,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     }
 
     const token = jwt.sign(
-      { id: user._id, role: user.role },
+      { id: user._id, role: user.role, workspace_id: user.workspace_id || null },
       process.env.JWT_SECRET,
       { expiresIn: '1d' }
     );
@@ -167,7 +169,8 @@ router.post('/login', loginLimiter, async (req, res) => {
       pesan: 'Login berhasil!',
       user: {
         id: user._id, nama: user.nama, email: user.email, role: user.role, 
-        no_hp: user.no_hp, alamat: user.alamat, nama_perusahaan: user.nama_perusahaan 
+        no_hp: user.no_hp, alamat: user.alamat, nama_perusahaan: user.nama_perusahaan,
+        workspace_id: user.workspace_id || null
       }
     });
   } catch (error) {
@@ -180,7 +183,7 @@ router.post('/login', loginLimiter, async (req, res) => {
 // =========================================================================
 router.get('/me', verifikasiToken, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select('-password');
+    const user = await User.findOne(workspaceFilter(req, { _id: req.user.id })).select('-password');
 
     if (!user) {
       return res.status(404).json({ pesan: 'Sesi tidak ditemukan.' });
@@ -208,14 +211,17 @@ router.put('/profile', verifikasiToken, async (req, res) => {
     // 👇 INTEGRASI: SATPAM PENGECEK DUPLIKAT NOMOR HP SAAT EDIT PROFIL
     // Cari apakah ada user LAIN (id berbeda) yang pakai nomor HP ini
     if (no_hp) {
-      const existingHp = await User.findOne({ no_hp: String(no_hp), _id: { $ne: req.user.id } });
+      const existingHp = await User.findOne(workspaceFilter(req, {
+        no_hp: String(no_hp),
+        _id: { $ne: req.user.id }
+      }));
       if (existingHp) {
         return res.status(400).json({ pesan: 'Gagal! Nomor HP ini sudah digunakan oleh akun lain.' });
       }
     }
 
-    const updatedUser = await User.findByIdAndUpdate(
-      req.user.id,
+    const updatedUser = await User.findOneAndUpdate(
+      workspaceFilter(req, { _id: req.user.id }),
       { nama, no_hp, alamat, nama_perusahaan, koordinat_lokasi, profil_lahan },
       { returnDocument: 'after', runValidators: true } // Memastikan data terbaru kembali ke frontend
     ).select('-password');
@@ -293,13 +299,14 @@ router.post('/google', async (req, res) => {
                 alamat: alamat || 'Belum diatur',
                 nama_perusahaan: normalizedRole === 'petani' ? '' : (nama_perusahaan || ''),
                 koordinat_lokasi: koordinat_lokasi || null,
-                profil_lahan: profil_lahan || undefined
+                profil_lahan: profil_lahan || undefined,
+                workspace_id: DEFAULT_WORKSPACE_ID
             });
             await user.save();
         }
 
         const jwtToken = jwt.sign(
-            { id: user._id, role: user.role },
+            { id: user._id, role: user.role, workspace_id: user.workspace_id || null },
             process.env.JWT_SECRET,
             { expiresIn: '7d' } 
         );
@@ -317,7 +324,8 @@ router.post('/google', async (req, res) => {
                 foto: picture, 
                 no_hp: user.no_hp, 
                 alamat: user.alamat,
-                nama_perusahaan: user.nama_perusahaan 
+                nama_perusahaan: user.nama_perusahaan,
+                workspace_id: user.workspace_id || null
             }
         });
 
@@ -340,7 +348,11 @@ router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
             return res.status(404).json({ pesan: 'Email tidak terdaftar.' });
         }
 
-        const resetToken = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '15m' });
+        const resetToken = jwt.sign(
+          { id: user._id, workspace_id: user.workspace_id || null },
+          process.env.JWT_SECRET,
+          { expiresIn: '15m' }
+        );
         const resetLink = `${process.env.FRONTEND_URL || 'https://www.agrocelebes.web.id'}/reset-password/${resetToken}`;
         const logoUrl = 'https://www.agrocelebes.web.id/logo.png';
 
@@ -388,7 +400,16 @@ router.post('/forgot-password', forgotPasswordLimiter, async (req, res) => {
 router.put('/reset-password/:token', async (req, res) => {
     try {
         const decoded = jwt.verify(req.params.token, process.env.JWT_SECRET);
-        const user = await User.findById(decoded.id);
+        if (
+          !Object.prototype.hasOwnProperty.call(decoded, 'workspace_id') ||
+          (decoded.workspace_id !== null && typeof decoded.workspace_id !== 'string')
+        ) {
+          return res.status(400).json({ pesan: 'Token tidak valid atau kedaluwarsa.' });
+        }
+        const user = await User.findOne({
+          _id: decoded.id,
+          workspace_id: decoded.workspace_id
+        });
         
         if (!user) return res.status(404).json({ pesan: 'Pengguna tidak ditemukan.' });
 

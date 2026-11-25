@@ -11,6 +11,7 @@ const { hitungNdviSatelit } = require('../utils/geeNdvi');
 // 🌟 PASTIKAN getLandCoverGEE ikut di-import agar sistem bisa mengecek jenis lahan
 const { getLandCoverGEE, labelLandCover } = require('../utils/geeLandCover');
 const { cloudinary } = require('../config/cloudinary'); 
+const { workspaceFilter } = require('../utils/workspace');
 
 const router = express.Router();
 
@@ -124,7 +125,7 @@ router.post('/analisis/:petaniId', verifikasiToken, authorizeRoles('kud', 'admin
       return res.status(400).json({ pesan: 'ID Petani tidak valid.' });
     }
 
-    const petani = await User.findById(petaniId);
+    const petani = await User.findOne(workspaceFilter(req, { _id: petaniId, role: 'petani' }));
     if (!petani?.koordinat_lokasi?.lat) {
       return res.status(400).json({ pesan: 'Koordinat GPS petani belum dipetakan.' });
     }

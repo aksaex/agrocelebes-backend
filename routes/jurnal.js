@@ -4,10 +4,12 @@ const Jurnal = require('../models/Jurnal');
 const User = require('../models/User');
 const { verifikasiToken: auth } = require('../middleware/authMiddleware');
 const { hitungAgroScore } = require('../utils/agroScore');
+const { workspaceFilter } = require('../utils/workspace');
 // 1. AMBIL SEMUA DATA JURNAL MILIK PETANI YANG LOGIN
 router.get('/', auth, async (req, res) => {
     try {
-        const data = await Jurnal.find({ petani_id: req.user.id }).sort({ tanggal: -1 });
+        const filter = req.isAdmin ? {} : { petani_id: req.user.id };
+        const data = await Jurnal.find(workspaceFilter(req, filter)).sort({ tanggal: -1 });
         res.json(data);
     } catch (error) {
         res.status(500).json({ pesan: 'Gagal mengambil data jurnal' });
@@ -17,9 +19,13 @@ router.get('/', auth, async (req, res) => {
 // 2. TAMBAH CATATAN BARU (KAS / JADWAL)
 router.post('/', auth, async (req, res) => {
     try {
+        if (req.isAdmin) {
+            return res.status(400).json({ pesan: 'Admin harus memiliki konteks workspace untuk membuat jurnal.' });
+        }
         const newJurnal = new Jurnal({
             ...req.body,
-            petani_id: req.user.id
+            petani_id: req.user.id,
+            workspace_id: req.workspaceId
         });
         await newJurnal.save();
         res.status(201).json(newJurnal);
@@ -31,7 +37,15 @@ router.post('/', auth, async (req, res) => {
 // 3. UPDATE STATUS JADWAL (Selesai / Belum)
 router.put('/:id', auth, async (req, res) => {
     try {
-        const updated = await Jurnal.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
+        const updates = { ...req.body };
+        delete updates.workspace_id;
+        delete updates.petani_id;
+        const updated = await Jurnal.findOneAndUpdate(
+            workspaceFilter(req, { _id: req.params.id }),
+            updates,
+            { returnDocument: 'after', runValidators: true }
+        );
+        if (!updated) return res.status(404).json({ pesan: 'Catatan tidak ditemukan.' });
         res.json(updated);
     } catch (error) {
         res.status(500).json({ pesan: 'Gagal mengupdate catatan' });
@@ -41,7 +55,8 @@ router.put('/:id', auth, async (req, res) => {
 // 4. HAPUS CATATAN
 router.delete('/:id', auth, async (req, res) => {
     try {
-        await Jurnal.findByIdAndDelete(req.params.id);
+        const deleted = await Jurnal.findOneAndDelete(workspaceFilter(req, { _id: req.params.id }));
+        if (!deleted) return res.status(404).json({ pesan: 'Catatan tidak ditemukan.' });
         res.json({ pesan: 'Catatan berhasil dihapus' });
     } catch (error) {
         res.status(500).json({ pesan: 'Gagal menghapus catatan' });
@@ -50,13 +65,17 @@ router.delete('/:id', auth, async (req, res) => {
 
 router.get('/agro-score/me', auth, async (req, res) => {
     try {
-        const user = await User.findById(req.user.id).select('profil_lahan');
+        const user = await User.findOne(workspaceFilter(req, { _id: req.user.id })).select('profil_lahan');
         if (!user) {
             return res.status(404).json({ pesan: 'Data pengguna tidak ditemukan.' });
         }
 
-        const totalJurnal = await Jurnal.countDocuments({ petani_id: req.user.id });
-        const jurnalSelesai = await Jurnal.countDocuments({ petani_id: req.user.id, status_selesai: true });
+        const scope = req.isAdmin ? {} : { petani_id: req.user.id };
+        const totalJurnal = await Jurnal.countDocuments(workspaceFilter(req, scope));
+        const jurnalSelesai = await Jurnal.countDocuments(workspaceFilter(req, {
+            ...scope,
+            status_selesai: true
+        }));
         const rasioJurnal = totalJurnal > 0 ? jurnalSelesai / totalJurnal : 0.3;
 
         const agroScore = hitungAgroScore({

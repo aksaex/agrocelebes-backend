@@ -16,8 +16,13 @@ const userSchema = new mongoose.Schema({
   },
   role: {
     type: String,
-    enum: ['petani', 'kud', 'pabrik', 'kios', 'admin'], // Sesuaikan dengan role Anda
+    enum: ['petani', 'kud', 'pabrik', 'kios', 'logistik', 'admin'],
     required: true,
+  },
+  workspace_id: {
+    type: String,
+    required: function () { return this.role !== 'admin'; },
+    default: function () { return this.role === 'admin' ? null : undefined; }
   },
   no_hp: {
     type: String,

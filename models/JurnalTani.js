@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 
 const jurnalTaniSchema = new mongoose.Schema({
+  workspace_id: { type: String, required: true },
   petani_id: { 
     type: mongoose.Schema.Types.ObjectId, 
     ref: 'User', 
