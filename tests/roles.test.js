@@ -19,5 +19,5 @@ test('[Roles] Role tidak valid ditolak', () => {
 });
 
 test('[Roles] Daftar role valid memuat seluruh role inti', () => {
-  assert.deepStrictEqual(VALID_ROLES, ['petani', 'kud', 'pabrik', 'kios', 'admin']);
+  assert.deepStrictEqual(VALID_ROLES, ['petani', 'kud', 'pabrik', 'kios', 'admin', 'logistik']);
 });
