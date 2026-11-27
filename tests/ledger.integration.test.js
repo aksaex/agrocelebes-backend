@@ -6,26 +6,39 @@ const mongoose = require('mongoose');
 const AuditLog = require('../models/AuditLog');
 const { appendAuditLog, verifyChain } = require('../services/ledger.service');
 
-describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
-  before(async () => {
-    await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 10000 });
-  });
+function isDedicatedTestDatabase(uri) {
+  if (!uri || process.env.RUN_DESTRUCTIVE_LEDGER_TESTS !== 'true') return false;
+  try {
+    const databaseName = new URL(uri).pathname.replace(/^\//, '');
+    return /(^|[_-])test([_-]|$)/i.test(databaseName);
+  } catch {
+    return false;
+  }
+}
 
-  beforeEach(async () => {
-    await AuditLog.deleteMany({});
-  });
+describe(
+  'Ledger MongoDB integration',
+  { skip: !isDedicatedTestDatabase(process.env.MONGO_URI) },
+  () => {
+    before(async () => {
+      await mongoose.connect(process.env.MONGO_URI, { serverSelectionTimeoutMS: 10000 });
+    });
 
-  after(async () => {
-    try {
-      if (mongoose.connection.readyState === 1) {
-        await AuditLog.deleteMany({});
+    beforeEach(async () => {
+      await AuditLog.deleteMany({});
+    });
+
+    after(async () => {
+      try {
+        if (mongoose.connection.readyState === 1) {
+          await AuditLog.deleteMany({});
+        }
+      } finally {
+        await mongoose.disconnect();
       }
-    } finally {
-      await mongoose.disconnect();
-    }
-  });
+    });
 
-  it('appends ten concurrent events with gapless chain indexes and no duplicate-key errors', async () => {
+    it('appends ten concurrent events with gapless chain indexes and no duplicate-key errors', async () => {
     const actorId = new mongoose.Types.ObjectId();
     const appended = await Promise.all(Array.from({ length: 10 }, (_, index) =>
       appendAuditLog({
@@ -40,9 +53,9 @@ describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
     assert.ok(appended.every(document => document.signature_sha256));
     const stored = await AuditLog.find({}).sort({ chain_index: 1 }).lean();
     assert.deepEqual(stored.map(document => document.chain_index), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-  });
+    });
 
-  it('detects a payload modified directly in MongoDB', async () => {
+    it('detects a payload modified directly in MongoDB', async () => {
     const actorId = new mongoose.Types.ObjectId();
     await Promise.all(Array.from({ length: 3 }, (_, index) =>
       appendAuditLog({
@@ -58,9 +71,9 @@ describe('Ledger MongoDB integration', { skip: !process.env.MONGO_URI }, () => {
 
     assert.equal(verification.valid, false);
     assert.equal(verification.broken_at, 1);
-  });
+    });
 
-  it('keeps unique chain indexes across two concurrent append batches', async () => {
+    it('keeps unique chain indexes across two concurrent append batches', async () => {
     const actorId = new mongoose.Types.ObjectId();
     const [firstBatch, secondBatch] = await Promise.all([
       Promise.all(Array.from({ length: 5 }, (_, index) =>

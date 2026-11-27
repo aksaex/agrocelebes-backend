@@ -7,6 +7,7 @@ const jurnalSchema = new mongoose.Schema({
         ref: 'User', 
         required: true 
     },
+    idempotency_key: { type: String, sparse: true, maxlength: 128 },
     tipe: { 
         type: String, 
         enum: ['kas', 'jadwal'], 
@@ -35,5 +36,13 @@ const jurnalSchema = new mongoose.Schema({
         default: false 
     }
 }, { timestamps: true });
+
+jurnalSchema.index(
+    { workspace_id: 1, petani_id: 1, idempotency_key: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { idempotency_key: { $type: 'string' } }
+    }
+);
 
 module.exports = mongoose.model('Jurnal', jurnalSchema);

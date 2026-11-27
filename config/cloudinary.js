@@ -21,6 +21,18 @@ const storage = new CloudinaryStorage({
 });
 
 const upload = multer({ storage: storage });
+const proofUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, callback) => {
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype)) {
+      const error = new Error('File harus berupa gambar JPG, PNG, atau WebP.');
+      error.status = 400;
+      return callback(error);
+    }
+    callback(null, true);
+  }
+});
 
 // 🌟 Pastikan mengekspor cloudinary secara eksplisit
-module.exports = { upload, cloudinary };
+module.exports = { upload, proofUpload, cloudinary };

@@ -11,8 +11,9 @@ const User = require('../models/User');
 const Escrow = require('../models/Escrow');
 const escrowRouter = require('../routes/escrow');
 const authRouter = require('../routes/auth');
+const runMongoIntegration = Boolean(process.env.MONGO_URI) && process.env.SKIP_MONGO_INTEGRATION !== 'true';
 
-describe('Workspace tenant isolation integration', { skip: !process.env.MONGO_URI }, () => {
+describe('Workspace tenant isolation integration', { skip: !runMongoIntegration }, () => {
   const workspaceA = 'KOPDES_LAWALLU';
   const workspaceB = 'KOPDES_TEST_B';
   let server;

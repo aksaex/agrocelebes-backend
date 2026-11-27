@@ -1,7 +1,9 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const AuditLog = require('../models/AuditLog');
 const ledger = require('../services/ledger.service');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
+const { normalizeRole } = require('../utils/roles');
 
 const router = express.Router();
 
@@ -45,9 +47,10 @@ router.get('/verify', verifikasiToken, authorizeRoles('admin'), async (req, res)
   }
 });
 
-router.get('/log', verifikasiToken, authorizeRoles('admin'), async (req, res) => {
+router.get(['/logs', '/log'], verifikasiToken, authorizeRoles('admin'), async (req, res) => {
   const from = parseIsoDate(req.query.from);
   const to = parseIsoDate(req.query.to);
+  const page = req.query.page === undefined ? 1 : Number(req.query.page);
   const requestedLimit = req.query.limit === undefined ? 50 : Number(req.query.limit);
 
   if (
@@ -55,14 +58,23 @@ router.get('/log', verifikasiToken, authorizeRoles('admin'), async (req, res) =>
     !to.valid ||
     (from.value && to.value && from.value > to.value) ||
     !Number.isInteger(requestedLimit) ||
-    requestedLimit < 1
+    requestedLimit < 1 ||
+    !Number.isInteger(page) ||
+    page < 1 ||
+    (req.query.actor_id && !mongoose.isValidObjectId(req.query.actor_id))
   ) {
     return res.status(400).json({ pesan: 'Filter audit log tidak valid.' });
   }
 
   const filter = {};
+  if (req.query.workspace_id) {
+    filter.workspace_id = String(req.query.workspace_id);
+  }
   if (req.query.event_type) {
     filter.event_type = String(req.query.event_type);
+  }
+  if (req.query.actor_id) {
+    filter.actor_id = req.query.actor_id;
   }
   if (from.value || to.value) {
     filter.timestamp = {};
@@ -71,11 +83,26 @@ router.get('/log', verifikasiToken, authorizeRoles('admin'), async (req, res) =>
   }
 
   try {
-    const logs = await AuditLog.find(filter)
-      .sort({ chain_index: -1 })
-      .limit(Math.min(requestedLimit, 500))
-      .lean();
-    res.json({ logs });
+    const limit = Math.min(requestedLimit, 100);
+    const [records, total] = await Promise.all([
+      AuditLog.find(filter)
+        .sort({ chain_index: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .populate('actor_id', 'nama role')
+        .lean(),
+      AuditLog.countDocuments(filter)
+    ]);
+    const logs = records.map(log => ({
+      ...log,
+      actor_id: log.actor_id
+        ? { ...log.actor_id, role: normalizeRole(log.actor_id.role) }
+        : null
+    }));
+    res.json({
+      logs,
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) }
+    });
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal mengambil audit log.', error: error.message });
   }

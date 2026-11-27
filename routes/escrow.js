@@ -6,10 +6,14 @@ const Lelang = require('../models/Lelang');
 const ledger = require('../services/ledger.service');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
 const { workspaceFilter } = require('../utils/workspace');
+const { KUD_ROLE_VALUES } = require('../utils/roles');
+const jurnalTaniRouter = require('./jurnalTani');
 
 const router = express.Router();
 
 const MAX_TRANSACTION_ATTEMPTS = 3;
+
+router.use('/:id/jurnal', jurnalTaniRouter);
 
 function getTopologyType() {
   if (mongoose.connection.readyState !== 1) return null;
@@ -127,7 +131,7 @@ router.post('/ajukan-pinjaman', verifikasiToken, authorizeRoles('petani', 'admin
         catatan: `Kontrak diajukan untuk lahan ${luas} Ha.`
       }, session);
 
-      const defaultKudQuery = User.findOne(workspaceFilter(req, { role: 'kud' }));
+      const defaultKudQuery = User.findOne(workspaceFilter(req, { role: { $in: KUD_ROLE_VALUES } }));
       const defaultKud = session
         ? await defaultKudQuery.session(session)
         : await defaultKudQuery;
@@ -187,13 +191,12 @@ router.post('/ajukan-pinjaman', verifikasiToken, authorizeRoles('petani', 'admin
 // ==========================================
 // 🌟 RUTE: AMBIL DAFTAR ESCROW
 // ==========================================
-router.get('/', verifikasiToken, authorizeRoles('petani', 'kud', 'pabrik', 'kios', 'admin'), async (req, res) => {
+router.get('/', verifikasiToken, authorizeRoles('petani', 'kud', 'pabrik', 'admin'), async (req, res) => {
   try {
     let query = {};
     if (req.user.role === 'petani') query = { petani_id: req.user.id };
     else if (req.user.role === 'kud') query = { $or: [{ status: 'pending' }, { kud_id: req.user.id }] };
     else if (req.user.role === 'pabrik') query = { $or: [{ status: 'verifikasi_lahan' }, { pabrik_id: req.user.id }] };
-    else if (req.user.role === 'kios') query = { $or: [{ status: 'dp_locked' }, { kios_id: req.user.id }] };
 
     const data = await withUsers(Escrow.find(workspaceFilter(req, query)).sort({ createdAt: -1 }), req);
     res.json(data);
@@ -216,7 +219,7 @@ router.get('/agregasi/tonase', verifikasiToken, authorizeRoles('kud', 'pabrik', 
   }
 });
 
-router.get('/:id', verifikasiToken, authorizeRoles('petani', 'kud', 'pabrik', 'kios', 'admin'), async (req, res) => {
+router.get('/:id', verifikasiToken, authorizeRoles('petani', 'kud', 'pabrik', 'admin'), async (req, res) => {
   try {
     const escrow = await withUsers(
       Escrow.findOne(workspaceFilter(req, { _id: req.params.id })),
@@ -351,14 +354,14 @@ router.put('/:id/pay-dp', verifikasiToken, authorizeRoles('pabrik', 'admin'), as
 // ==========================================
 // 🌟 RUTE ESTAFET: KIOS SERAHKAN PUPUK
 // ==========================================
-router.put('/:id/deliver-fertilizer', verifikasiToken, authorizeRoles('kios', 'admin'), async (req, res) => {
+router.put('/:id/deliver-fertilizer', verifikasiToken, authorizeRoles('kud', 'admin'), async (req, res) => {
   try {
     const result = await withBusinessTransaction(async session => {
       const doc = await findById(Escrow, req.params.id, session, req);
       if (!doc) return null;
 
       const previousStatus = doc.status;
-      if (req.user.role === 'kios') doc.kios_id = req.user.id;
+      if (req.user.role === 'kud') doc.kud_id = req.user.id;
       doc.status = 'pupuk_diserahkan';
       await saveDocument(doc, session);
 

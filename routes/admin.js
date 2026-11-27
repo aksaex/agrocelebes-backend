@@ -1,7 +1,9 @@
 const express = require('express');
 const User = require('../models/User');
+const ForwardContract = require('../models/ForwardContract');
 // const Product = require('../models/Product'); // Dimatikan sementara
 const { verifikasiToken } = require('../middleware/authMiddleware');
+const { KUD_ROLE_VALUES, normalizeRole } = require('../utils/roles');
 
 // IMPORT Cloudinary
 const { cloudinary } = require('../config/cloudinary');
@@ -21,16 +23,50 @@ const khususAdmin = (req, res, next) => {
 // =========================================================
 router.get('/stats', verifikasiToken, khususAdmin, async (req, res) => {
   try {
-    const totalPetani = await User.countDocuments({ role: 'petani' });
-    const totalKud = await User.countDocuments({ role: 'kud' });
-    const totalPabrik = await User.countDocuments({ role: 'pabrik' });
-    const totalKios = await User.countDocuments({ role: 'kios' });
-    
-    // BYPASS PRODUK KE ANGKA 0 KARENA MODEL PRODUCT DIMATIKAN
-    const totalKomoditas = 0;
-    const produkBaru = 0;
+    const [totalUsers, totalPetani, totalKud, totalPabrik, activeWorkspaces, lyriTotals, contractTotals] = await Promise.all([
+      User.countDocuments({}),
+      User.countDocuments({ role: 'petani' }),
+      User.countDocuments({ role: { $in: KUD_ROLE_VALUES } }),
+      User.countDocuments({ role: 'pabrik' }),
+      User.distinct('workspace_id', {
+        role: 'petani',
+        workspace_id: { $exists: true, $ne: null }
+      }),
+      User.aggregate([
+        { $match: { role: 'petani', 'lyri_terakhir.skor_akhir': { $type: 'number' } } },
+        { $group: { _id: null, rataRataLyri: { $avg: '$lyri_terakhir.skor_akhir' } } }
+      ]),
+      ForwardContract.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalKontrak: { $sum: 1 },
+            totalTonase: { $sum: '$kuota_ton' },
+            rataRataMaeTimbangan: {
+              $avg: {
+                $cond: [
+                  { $and: [{ $eq: ['$status', 'settled'] }, { $gt: ['$tonase_prediksi_lyri_kg', 0] }] },
+                  '$mae_tonase',
+                  null
+                ]
+              }
+            }
+          }
+        }
+      ])
+    ]);
 
-    res.json({ totalPetani, totalKud, totalPabrik, totalKios, totalKomoditas, produkBaru });
+    res.json({
+      totalUsers,
+      totalPetani,
+      totalKud,
+      totalPabrik,
+      totalKontrak: contractTotals[0]?.totalKontrak || 0,
+      totalTonase: contractTotals[0]?.totalTonase || 0,
+      totalKlasterAktif: activeWorkspaces.length,
+      rataRataLyri: lyriTotals[0]?.rataRataLyri ?? null,
+      rataRataMaeTimbangan: contractTotals[0]?.rataRataMaeTimbangan ?? null
+    });
   } catch (error) {
     console.error("Error Fetch Stats:", error);
     res.status(500).json({ pesan: 'Gagal mengambil statistik server.' });
@@ -42,8 +78,8 @@ router.get('/stats', verifikasiToken, khususAdmin, async (req, res) => {
 // =========================================================
 router.get('/users', verifikasiToken, khususAdmin, async (req, res) => {
   try {
-    const users = await User.find().select('-password').sort({ createdAt: -1 });
-    res.json(users);
+    const users = await User.find().select('-password -geotag_idempotency_keys').sort({ createdAt: -1 }).lean();
+    res.json(users.map(user => ({ ...user, role: normalizeRole(user.role) })));
   } catch (error) {
     res.status(500).json({ pesan: error.message });
   }

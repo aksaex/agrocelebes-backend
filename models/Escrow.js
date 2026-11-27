@@ -34,6 +34,7 @@ const escrowSchema = new mongoose.Schema({
     enum: ['pending', 'verifikasi_lahan', 'dp_locked', 'pupuk_diserahkan', 'selesai'],
     default: 'pending'
   },
+  legacy: { type: Boolean, default: true },
   catatan: { type: String, default: '' }
 }, { timestamps: true });
 

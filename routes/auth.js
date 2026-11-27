@@ -156,8 +156,9 @@ router.post('/login', loginLimiter, async (req, res) => {
       return res.status(400).json({ pesan: 'Password salah!' });
     }
 
+    const normalizedRole = normalizeRole(user.role);
     const token = jwt.sign(
-      { id: user._id, role: user.role, workspace_id: user.workspace_id || null },
+      { id: user._id, role: normalizedRole, workspace_id: user.workspace_id || null },
       process.env.JWT_SECRET,
       { expiresIn: '1d' }
     );
@@ -168,7 +169,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     res.json({
       pesan: 'Login berhasil!',
       user: {
-        id: user._id, nama: user.nama, email: user.email, role: user.role, 
+        id: user._id, nama: user.nama, email: user.email, role: normalizedRole,
         no_hp: user.no_hp, alamat: user.alamat, nama_perusahaan: user.nama_perusahaan,
         workspace_id: user.workspace_id || null
       }
@@ -183,13 +184,14 @@ router.post('/login', loginLimiter, async (req, res) => {
 // =========================================================================
 router.get('/me', verifikasiToken, async (req, res) => {
   try {
-    const user = await User.findOne(workspaceFilter(req, { _id: req.user.id })).select('-password');
+    const user = await User.findOne(workspaceFilter(req, { _id: req.user.id }))
+      .select('-password -geotag_idempotency_keys');
 
     if (!user) {
       return res.status(404).json({ pesan: 'Sesi tidak ditemukan.' });
     }
 
-    res.json({ user });
+    res.json({ user: { ...user.toObject(), role: normalizeRole(user.role) } });
   } catch (error) {
     res.status(500).json({ pesan: 'Gagal membaca sesi pengguna.', error: error.message });
   }
@@ -224,9 +226,12 @@ router.put('/profile', verifikasiToken, async (req, res) => {
       workspaceFilter(req, { _id: req.user.id }),
       { nama, no_hp, alamat, nama_perusahaan, koordinat_lokasi, profil_lahan },
       { returnDocument: 'after', runValidators: true } // Memastikan data terbaru kembali ke frontend
-    ).select('-password');
+    ).select('-password -geotag_idempotency_keys');
 
-    res.json({ pesan: 'Profil berhasil diperbarui!', user: updatedUser });
+    res.json({
+      pesan: 'Profil berhasil diperbarui!',
+      user: updatedUser ? { ...updatedUser.toObject(), role: normalizeRole(updatedUser.role) } : null
+    });
   } catch (error) {
     // 👇 PENCEGAT ERROR DUPLIKAT DARI MONGODB (KODE 11000) - Tetap dipertahankan sebagai fail-safe cadangan
     if (error.code === 11000) {
@@ -305,8 +310,9 @@ router.post('/google', async (req, res) => {
             await user.save();
         }
 
+        const normalizedUserRole = normalizeRole(user.role);
         const jwtToken = jwt.sign(
-            { id: user._id, role: user.role, workspace_id: user.workspace_id || null },
+            { id: user._id, role: normalizedUserRole, workspace_id: user.workspace_id || null },
             process.env.JWT_SECRET,
             { expiresIn: '7d' } 
         );
@@ -320,7 +326,7 @@ router.post('/google', async (req, res) => {
                 id: user._id, 
                 nama: user.nama, 
                 email: user.email, 
-                role: user.role, 
+                role: normalizedUserRole,
                 foto: picture, 
                 no_hp: user.no_hp, 
                 alamat: user.alamat,

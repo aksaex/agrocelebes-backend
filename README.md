@@ -31,3 +31,9 @@ Model `AuditLog` menggunakan `autoIndex: false` untuk mencegah pembuatan index o
 ```bash
 node scripts/syncIndexes.js
 ```
+
+## Fase Tahun ke-1: integrasi dinonaktifkan
+
+Rute `/api/bank` dan `/api/lelang` (serta alias `/api/v1/bank` dan `/api/v1/lelang`) mengembalikan HTTP 403 secara default. Aktifkan hanya pada lingkungan yang memang disetujui dengan `ENABLE_BANK_INSURANCE_INTEGRATION=true`. Webhook pembayaran juga wajib memakai `BANK_WEBHOOK_SECRET`; signature HMAC-SHA256 dihitung dari JSON payload dengan kunci diurutkan dan properti `signature` dikeluarkan, lalu dikirim melalui header `X-Bank-Signature` atau properti body `signature`.
+
+Rute API utama tersedia pada prefix `/api/v1/` sebagai alias kompatibilitas klien; autentikasi dan isolasi workspace tetap berlaku.

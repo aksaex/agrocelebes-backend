@@ -1,290 +1,379 @@
-// routes/satellite.js
 const express = require('express');
-const xml2js = require('xml2js'); 
-const axios = require('axios');   
+const xml2js = require('xml2js');
+const axios = require('axios');
 const User = require('../models/User');
+const ClusterSatelliteAudit = require('../models/ClusterSatelliteAudit');
 const { verifikasiToken, authorizeRoles } = require('../middleware/authMiddleware');
-const { hitungAgroScore } = require('../utils/agroScore');
-
-// IMPORT UTILITAS GEE & CLOUDINARY
-const { hitungNdviSatelit } = require('../utils/geeNdvi');
-// 🌟 PASTIKAN getLandCoverGEE ikut di-import agar sistem bisa mengecek jenis lahan
-const { getLandCoverGEE, labelLandCover } = require('../utils/geeLandCover');
-const { cloudinary } = require('../config/cloudinary'); 
+const { hitungLYRI } = require('../services/lyri.service');
+const { hitungSkorPortofolio } = require('../utils/portfolioScore');
+const { analyzeSatellite } = require('../utils/stacSatellite');
+const { calculateBufferMetrics, calculateYieldProjection } = require('../utils/clusterMetrics');
+const { isPointInsidePolygon, validatePolygon } = require('../utils/geo');
 const { workspaceFilter } = require('../utils/workspace');
+const ledger = require('../services/ledger.service');
 
 const router = express.Router();
 
-// Cache di memori untuk menekan beban server (Server Load Efficiency)
-const ndviCache = new Map();
-const CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // Cache bertahan 7 hari
-
-// =====================================================================
-// HELPER 1: CLOUDINARY UPLOADER (SOLUSI LINK GAMBAR KEDALUWARSA)
-// Penjelasan Juri: "Satelit GEE hanya memberikan link sementara. 
-// Sistem kami otomatis mengunduh dan menyimpannya secara permanen 
-// di Cloudinary agar bukti lahan (Space-Verified Credit) tidak pernah hilang."
-// =====================================================================
-async function uploadGeeImageToCloudinary(geeImageUrl, petaniId) {
-  try {
-      if (!geeImageUrl) return null;
-
-      // Tarik binary buffer langsung dari server luar angkasa (GEE)
-      const response = await axios.get(geeImageUrl, { responseType: 'arraybuffer' });
-      const buffer = Buffer.from(response.data);
-
-      // Upload stream ke Cloudinary
-      const uploadResult = await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-              {
-                  folder: 'agrocelebes_satelit_sawah',
-                  public_id: `sawah_${petaniId}_${Date.now()}`, // ID Unik per verifikasi
-                  resource_type: 'image'
-              },
-              (error, result) => {
-                  if (error) reject(error);
-                  else resolve(result);
-              }
-          );
-          stream.end(buffer);
-      });
-
-      console.log("✅ Gambar satelit diamankan di Cloudinary:", uploadResult.secure_url);
-      return uploadResult.secure_url; 
-  } catch (err) {
-      console.error("⚠️ Gagal upload Cloudinary:", err.message);
-      return null; 
+function getFarmerGeometry(farmer) {
+  if (farmer.lahan_polygon) {
+    const polygon = farmer.lahan_polygon.toObject
+      ? farmer.lahan_polygon.toObject()
+      : farmer.lahan_polygon;
+    if (polygon.type === 'Polygon' && Array.isArray(polygon.coordinates)) return polygon;
   }
+  const { lat, lng } = farmer.koordinat_lokasi || {};
+  if (isCoordinateNumber(lat) && isCoordinateNumber(lng)) {
+    return { type: 'Point', coordinates: [Number(lng), Number(lat)] };
+  }
+  return null;
 }
 
-// =====================================================================
-// HELPER 2: INTEGRASI API BMKG (MITIGASI RISIKO CUACA PUSO)
-// Penjelasan Juri: "Kami tidak hanya melihat kesuburan tanah, tapi 
-// juga memitigasi risiko gagal panen dengan menarik data curah hujan 
-// real-time dari BMKG untuk mengkalkulasi AgroScore akhir."
-// =====================================================================
-async function getSkorCuacaDinamis(lat, lng) {
-  try {
-    let kodeWilayah = '73.11.04.1001'; // Default: Kab. Barru
-    if (lat > -4.2 && lng < 119.7) kodeWilayah = '73.72.01.1001'; // Parepare
-    else if (lat > -4.2 && lng >= 119.7) kodeWilayah = '73.14.01.1001'; // Sidrap
-    else if (lat < -4.8) kodeWilayah = '73.09.01.1001'; // Maros
+function isCoordinateNumber(value) {
+  return value !== null && value !== undefined && value !== '' &&
+    Number.isFinite(Number(value));
+}
 
-    const response = await axios.get(
-      'https://data.bmkg.go.id/DataMKG/MEWS/DigitalForecast/DigitalForecast-SulawesiSelatan.xml',
-      { timeout: 8000 }
-    );
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const result = await parser.parseStringPromise(response.data);
-
-    const areas = result?.data?.forecast?.area;
-    const areaList = Array.isArray(areas) ? areas : [areas];
-    const targetArea = areaList.find(a => a?.$.id === kodeWilayah) || areaList[0];
-
-    if (!targetArea?.parameter) return 0.60;
-
-    const params = Array.isArray(targetArea.parameter) ? targetArea.parameter : [targetArea.parameter];
-    const rainParam = params.find(p => p?.$.id === 'rain');
-
-    let rainValues = [];
-    if (rainParam?.timerange) {
-      const timers = Array.isArray(rainParam.timerange) ? rainParam.timerange : [rainParam.timerange];
-      rainValues = timers.slice(0, 3).map(tr => {
-        const val = tr?.value;
-        const v = Array.isArray(val) ? val[0] : val;
-        return parseFloat(v?._ || v);
-      }).filter(v => !isNaN(v));
+function getFarmerCoordinate(farmer, geometry) {
+  const { lat, lng } = farmer.koordinat_lokasi || {};
+  if (isCoordinateNumber(lat) && isCoordinateNumber(lng)) {
+    return [Number(lng), Number(lat)];
+  }
+  if (geometry.type === 'Polygon') {
+    const points = geometry.coordinates[0].slice(0, -1);
+    if (points.length) {
+      return [
+        points.reduce((sum, point) => sum + point[0], 0) / points.length,
+        points.reduce((sum, point) => sum + point[1], 0) / points.length
+      ];
     }
-
-    let avgRain = rainValues.length > 0 ? rainValues.reduce((a, b) => a + b, 0) / rainValues.length : 5;
-
-    // Matriks Skor Cuaca (Terlalu kering atau terlalu basah = Skor turun)
-    let skor;
-    if (avgRain >= 5 && avgRain <= 20) skor = 0.95;
-    else if (avgRain > 20 && avgRain <= 40) skor = 0.75;
-    else if (avgRain > 40) skor = 0.45;
-    else if (avgRain >= 1 && avgRain < 5) skor = 0.70;
-    else skor = 0.40;
-
-    console.log(`🌤️ BMKG ${kodeWilayah}: Hujan rata-rata ${avgRain.toFixed(1)} mm/hari → skor ${skor}`);
-    return skor;
-  } catch (error) {
-    console.warn("⚠️ API BMKG gagal:", error.message, "— pakai fallback 0.55");
-    return 0.55;
   }
+  return null;
 }
 
-// =====================================================================
-// ENDPOINT UTAMA: SPACE-VERIFIED CREDIT CORE SYSTEM
-// =====================================================================
+function getSkorCuacaDinamis(lat, lng) {
+  return (async () => {
+    try {
+      let kodeWilayah = '73.11.04.1001';
+      if (lat > -4.2 && lng < 119.7) kodeWilayah = '73.72.01.1001';
+      else if (lat > -4.2 && lng >= 119.7) kodeWilayah = '73.14.01.1001';
+      else if (lat < -4.8) kodeWilayah = '73.09.01.1001';
+
+      const response = await axios.get(
+        'https://data.bmkg.go.id/DataMKG/MEWS/DigitalForecast/DigitalForecast-SulawesiSelatan.xml',
+        { timeout: 8000 }
+      );
+      const parser = new xml2js.Parser({ explicitArray: false });
+      const result = await parser.parseStringPromise(response.data);
+      const areas = result?.data?.forecast?.area;
+      const areaList = Array.isArray(areas) ? areas : [areas];
+      const targetArea = areaList.find(area => area?.$.id === kodeWilayah) || areaList[0];
+      if (!targetArea?.parameter) return 55;
+
+      const parameters = Array.isArray(targetArea.parameter)
+        ? targetArea.parameter
+        : [targetArea.parameter];
+      const rainParameter = parameters.find(parameter => parameter?.$.id === 'rain');
+      const timeranges = Array.isArray(rainParameter?.timerange)
+        ? rainParameter.timerange
+        : (rainParameter?.timerange ? [rainParameter.timerange] : []);
+      const rainValues = timeranges.slice(0, 3).map(timerange => {
+        const value = Array.isArray(timerange?.value) ? timerange.value[0] : timerange?.value;
+        return Number.parseFloat(value?._ || value);
+      }).filter(Number.isFinite);
+      const averageRain = rainValues.length
+        ? rainValues.reduce((sum, value) => sum + value, 0) / rainValues.length
+        : 5;
+
+      if (averageRain >= 5 && averageRain <= 20) return 95;
+      if (averageRain <= 40 && averageRain > 20) return 75;
+      if (averageRain > 40) return 45;
+      if (averageRain >= 1) return 70;
+      return 40;
+    } catch (error) {
+      console.warn('BMKG API tidak tersedia; menggunakan skor cuaca fallback 55:', error.message);
+      return 55;
+    }
+  })();
+}
+
+async function calculateFarmerLyri(farmer, geometry, coordinates, options = {}) {
+  const previous = farmer.lyri_terakhir || {};
+  const satellite = await analyzeSatellite({
+    geometry,
+    coordinates,
+    historical: { ndvi: previous.ndvi, evi: previous.evi },
+    ...options
+  });
+  if (satellite.ditolak) {
+    return { rejected: true, satellite };
+  }
+  const coordinatesLatLng = { lat: coordinates[1], lng: coordinates[0] };
+  const bmkgScore = await getSkorCuacaDinamis(
+    coordinatesLatLng.lat,
+    coordinatesLatLng.lng
+  );
+  const portfolioScore = hitungSkorPortofolio(farmer);
+  const lyri = hitungLYRI({
+    ndviScore: satellite.vegetation_score,
+    bmkgScore,
+    portofolioScore: portfolioScore
+  });
+  const areaHa = Number(farmer.profil_lahan?.luas_lahan_ha) || 0;
+  return {
+    rejected: false,
+    satellite,
+    lyri: {
+      ...lyri,
+      ndvi: satellite.ndvi,
+      evi: satellite.evi,
+      sar_vv_vh: satellite.sar_vv_vh,
+      bmkg_score: bmkgScore,
+      portofolio_score: portfolioScore,
+      proyeksi_tonase_ha: calculateYieldProjection(1, lyri.skor_akhir),
+      updated_at: new Date(),
+      sumber_data: satellite.sumber_data
+    },
+    areaHa
+  };
+}
+
+async function saveFarmerLyri(farmer, analysis) {
+  farmer.lyri_terakhir = analysis.lyri;
+  farmer.profil_lahan = {
+    ...farmer.profil_lahan?.toObject?.() || farmer.profil_lahan || {},
+    ndvi_score: analysis.satellite.ndvi,
+    cuaca_score: analysis.lyri.bmkg_score / 100,
+    last_verified: analysis.lyri.updated_at
+  };
+  await farmer.save();
+}
+
+function getWorkspaceId(req, body) {
+  return req.isAdmin
+    ? String(body.workspace_id || req.query.workspace_id || '')
+    : String(req.workspaceId || '');
+}
+
 router.post('/analisis/:petaniId', verifikasiToken, authorizeRoles('kud', 'admin'), async (req, res) => {
   try {
     const { petaniId } = req.params;
-
-    if (!petaniId || petaniId === 'undefined' || petaniId.length !== 24) {
+    if (!/^[a-f\d]{24}$/i.test(petaniId)) {
       return res.status(400).json({ pesan: 'ID Petani tidak valid.' });
     }
 
-    const petani = await User.findOne(workspaceFilter(req, { _id: petaniId, role: 'petani' }));
-    if (!petani?.koordinat_lokasi?.lat) {
-      return res.status(400).json({ pesan: 'Koordinat GPS petani belum dipetakan.' });
+    const farmer = await User.findOne(workspaceFilter(req, {
+      _id: petaniId,
+      role: 'petani'
+    }));
+    if (!farmer) return res.status(404).json({ pesan: 'Petani tidak ditemukan di workspace ini.' });
+
+    const geometry = getFarmerGeometry(farmer);
+    if (!geometry) return res.status(400).json({ pesan: 'Koordinat GPS atau poligon lahan petani belum tersedia.' });
+    const coordinates = getFarmerCoordinate(farmer, geometry);
+    if (!coordinates) return res.status(400).json({ pesan: 'Koordinat representatif lahan tidak valid.' });
+    const [lng, lat] = coordinates;
+    if (lat < -6 || lat > -2 || lng < 118 || lng > 121) {
+      return res.status(400).json({ pesan: 'Verifikasi satelit saat ini difokuskan untuk wilayah Sulawesi Selatan.' });
     }
 
-    const { lat, lng } = petani.koordinat_lokasi;
-
-    // 1. GEO-FENCING (Keamanan Lapisan 1)
-    // Penjelasan Juri: "Sistem mengunci batas teritorial secara algoritmik 
-    // agar hanya lahan di area Pilot Project (Sulsel) yang bisa diakses."
-    if (lat < -6 || lat > -2 || lng < 118 || lng > 121) {
-      return res.status(400).json({
-        pesan: '❌ Layanan verifikasi satelit saat ini difokuskan untuk wilayah Sulawesi Selatan.'
+    const analysis = await calculateFarmerLyri(farmer, geometry, coordinates);
+    if (analysis.rejected) {
+      return res.status(422).json({
+        pesan: 'Verifikasi anti-fraud menolak piksel lahan yang terdeteksi sebagai air/tutupan non-pertanian.',
+        status: 'ditolak_jenis_lahan',
+        sumber_data: analysis.satellite.sumber_data,
+        scl: analysis.satellite.scl
       });
     }
 
-    // 2. CACHE HIT (Kecepatan & Efisiensi Biaya)
-    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
-    if (ndviCache.has(cacheKey)) {
-      const cached = ndviCache.get(cacheKey);
-      
-      if ((Date.now() - cached.timestamp < CACHE_TTL) && cached.gambar_sawah) {
-        console.log(`⚡ Cache hit: ${cacheKey}`);
-        
-        // Perbarui riwayat validasi petani di DB
-        petani.profil_lahan = {
-          ...petani.profil_lahan,
-          ndvi_score: cached.ndvi,
-          agro_score_final: cached.agroScore,
-          agro_kategori: cached.kategori,
-          land_cover_kode: cached.landCoverKode,
-          gambar_sawah: cached.gambar_sawah,
-          last_verified: new Date()
+    await saveFarmerLyri(farmer, analysis);
+    await ledger.appendAuditLog({
+      eventType: 'SATELLITE_AUDIT_EXECUTED',
+      payload: {
+        petani_id: String(farmer._id),
+        lyri_score: analysis.lyri.skor_akhir,
+        ndvi: analysis.lyri.ndvi,
+        evi: analysis.lyri.evi,
+        sumber_data: analysis.lyri.sumber_data,
+        warnings: analysis.satellite.warnings
+      },
+      actorId: req.user.id,
+      workspaceId: String(farmer.workspace_id)
+    });
+
+    res.json({
+      pesan: 'Analisis LYRI selesai.',
+      status_lahan: analysis.satellite.anti_fraud_status,
+      ndvi: analysis.lyri.ndvi,
+      evi: analysis.lyri.evi,
+      sat_vv_vh: analysis.lyri.sar_vv_vh,
+      satelit: analysis.lyri.sumber_data,
+      sumber_data: analysis.lyri.sumber_data,
+      lyri: analysis.lyri,
+      lyri_score: analysis.lyri.skor_akhir,
+      proyeksi_tonase_ha: analysis.lyri.proyeksi_tonase_ha,
+      warnings: analysis.satellite.warnings
+    });
+  } catch (error) {
+    console.error('Gagal menjalankan analisis satelit:', error);
+    res.status(500).json({ pesan: 'Analisis satelit gagal diproses.', error: error.message });
+  }
+});
+
+router.post('/klaster/audit', verifikasiToken, authorizeRoles('kud', 'admin'), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const workspaceId = getWorkspaceId(req, body);
+    if (!workspaceId) {
+      return res.status(400).json({ pesan: 'workspace_id wajib ditentukan untuk audit admin.' });
+    }
+    let macroPolygon = null;
+    if (body.lahan_polygon) {
+      validatePolygon(body.lahan_polygon);
+      macroPolygon = body.lahan_polygon;
+    }
+
+    const filter = { role: 'petani', workspace_id: workspaceId };
+    const farmers = await User.find(workspaceFilter(req, filter));
+    const audited = [];
+    const anomalies = [];
+    const weeklyMap = new Map();
+    let rejected = 0;
+    let completed = 0;
+
+    for (const farmer of farmers) {
+      const geometry = getFarmerGeometry(farmer);
+      const coordinates = geometry ? getFarmerCoordinate(farmer, geometry) : null;
+      if (
+        macroPolygon &&
+        coordinates &&
+        !isPointInsidePolygon(coordinates, macroPolygon)
+      ) {
+        continue;
+      }
+      if (!geometry || !coordinates) {
+        rejected += 1;
+        audited.push({ petani_id: String(farmer._id), status: 'koordinat_tidak_tersedia' });
+        continue;
+      }
+
+      try {
+        const previousScore = Number(farmer.lyri_terakhir?.skor_akhir);
+        const analysis = await calculateFarmerLyri(farmer, geometry, coordinates);
+        if (analysis.rejected) {
+          rejected += 1;
+          audited.push({
+            petani_id: String(farmer._id),
+            status: 'ditolak_non_pertanian',
+            sumber_data: analysis.satellite.sumber_data
+          });
+          continue;
+        }
+
+        await saveFarmerLyri(farmer, analysis);
+        completed += 1;
+        audited.push({
+          petani_id: String(farmer._id),
+          status: 'berhasil',
+          lyri_score: analysis.lyri.skor_akhir,
+          sumber_data: analysis.lyri.sumber_data
+        });
+        if (Number.isFinite(previousScore)) {
+          const decrease = previousScore - analysis.lyri.skor_akhir;
+          if (decrease > 15) {
+            anomalies.push({
+              petani_id: farmer._id,
+              skor_sebelumnya: previousScore,
+              skor_terbaru: analysis.lyri.skor_akhir,
+              penurunan_skor: decrease
+            });
+          }
+        }
+
+        const area = Number(farmer.profil_lahan?.luas_lahan_ha) || 0;
+        const projectedTonnage = calculateYieldProjection(area, analysis.lyri.skor_akhir);
+        const estimatedHarvest = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000);
+        estimatedHarvest.setUTCHours(0, 0, 0, 0);
+        estimatedHarvest.setUTCDate(
+          estimatedHarvest.getUTCDate() - ((estimatedHarvest.getUTCDay() + 6) % 7)
+        );
+        const week = estimatedHarvest.toISOString().slice(0, 10);
+        const entry = weeklyMap.get(week) || {
+          minggu_panen: week,
+          luas_ha: 0,
+          proyeksi_tonase: 0,
+          jumlah_petani: 0
         };
-        await petani.save();
-        
-        return res.json({
-          pesan: `✅ Pemindaian instan (0.1ms) dari database terverifikasi`,
-          status_lahan: cached.statusVegetasi,
-          ndvi: cached.ndvi,
-          satelit: 'Sentinel-2 (Cache)',
-          land_cover_label: labelLandCover(cached.landCoverKode),
-          agro_score: cached.agroScore,
-          kategori: cached.kategori,
-          koordinat: { lat, lng },
-          gambar_sawah: cached.gambar_sawah
+        entry.luas_ha += area;
+        entry.proyeksi_tonase += projectedTonnage;
+        entry.jumlah_petani += 1;
+        weeklyMap.set(week, entry);
+      } catch (error) {
+        rejected += 1;
+        audited.push({
+          petani_id: String(farmer._id),
+          status: 'gagal_dianalisis',
+          pesan: error.message
         });
       }
-      ndviCache.delete(cacheKey); // Hapus jika sudah usang/rusak
     }
 
-    // =====================================================================
-    // 3. ANTI-FRAUD SYSTEM: ESA WORLDCOVER (Keamanan Lapisan 2 - BRUTAL)
-    // Penjelasan Juri: "Ini adalah 'Data Moat' kami. Kami memblokir 100% 
-    // percobaan pengajuan lahan palsu, baik itu atap rumah kos, lapangan beton, 
-    // maupun hutan belantara, menggunakan data klasifikasi lahan ESA dari angkasa."
-    // =====================================================================
-    console.log(`🔍 Memeriksa Anti-Fraud Tutupan Lahan via ESA WorldCover untuk (${lat}, ${lng})...`);
-    
-    // Ambil kode klasifikasi lahan dari satelit
-    const landCoverMentah = await getLandCoverGEE(lat, lng);
-
-    // Normalisasi ke angka: GEE bisa mengirim kode sebagai string (mis. "40"),
-    // jangan sampai lahan valid justru salah ditolak.
-    const landCoverKode = (landCoverMentah === null || landCoverMentah === undefined || landCoverMentah === '')
-      ? null
-      : Number(landCoverMentah);
-
-    // KODE ESA: 40 = Cropland (Lahan Pertanian), 90 = Herbaceous Wetland (Sawah Tergenang Air)
-    const LAHAN_PERTANIAN_VALID = [40, 90]; 
-
-    // Jika kode bukan 40 atau 90, SISTEM MENOLAK TANPA AMPUN (HTTP 400)
-    if (landCoverKode === null || !LAHAN_PERTANIAN_VALID.includes(landCoverKode)) {
-      const namaLabel = labelLandCover(landCoverKode);
-      console.warn(`⛔ [FRAUD DITOLAK] Lokasi terdeteksi sebagai: ${namaLabel}`);
-      
-      return res.status(400).json({
-        pesan: `❌ Verifikasi Ditolak (Sistem Anti-Fraud). Titik koordinat terdeteksi sebagai "${namaLabel}". Sistem kami hanya mengizinkan Lahan Pertanian.`,
-        status: 'ditolak_jenis_lahan',
-        land_cover_kode: landCoverKode,
-        land_cover_label: namaLabel
-      });
-    }
-    console.log(`✅ Validasi Anti-Fraud Lolos. Tipe Lahan: ${labelLandCover(landCoverKode)}`);
-
-    // =====================================================================
-    // 4. PEMINDAIAN KESEHATAN LAHAN (NDVI) VIA SENTINEL-2
-    // Penjelasan Juri: "Setelah lahan terbukti asli, kami membedah kesehatan 
-    // tanaman menggunakan inframerah satelit (NDVI). Ini proksi kelayakan kreditnya."
-    // =====================================================================
-    console.log(`📡 Memulai ekstraksi data spasial NDVI...`);
-    const hasilSatelit = await hitungNdviSatelit(lat, lng);
-
-    if (!hasilSatelit.tersedia) {
-      return res.status(503).json({
-        pesan: `⚠️ Sistem terhalang awan tebal. ${hasilSatelit.pesan || ''}`,
-        status: 'gagal_teknis'
-      });
-    }
-
-    const finalNdvi = hasilSatelit.ndvi;
-    const urlGeeSementara = hasilSatelit.gambar_url; 
-    console.log(`✅ Kesehatan Lahan (NDVI): ${finalNdvi}`);
-
-    // 5. PENGAWETAN BUKTI DIGITAL KE CLOUD
-    console.log("☁️ Mengunci bukti visual lahan ke Cloudinary...");
-    const urlGambarPermanen = await uploadGeeImageToCloudinary(urlGeeSementara, petaniId);
-
-    // Deteksi Fase Tanam
-    let statusVegetasi = 'Fase Pertumbuhan Vegetatif';
-    if (finalNdvi < 0.20) {
-      statusVegetasi = 'Fase Persiapan / Pengolahan Lahan';
-    }
-
-    // 6. GENERATE AGROSCORE (Scoring Kredit Pengganti Agunan)
-    const skorBmkg = await getSkorCuacaDinamis(lat, lng);
-    const hasilScore = hitungAgroScore(finalNdvi, skorBmkg, 0.9);
-
-    // 7. SIMPAN KE CACHE MEMORI
-    ndviCache.set(cacheKey, {
-      ndvi: finalNdvi,
-      agroScore: hasilScore.score,
-      kategori: hasilScore.kategori,
-      landCoverKode: landCoverKode,
-      statusVegetasi: statusVegetasi,
-      gambar_sawah: urlGambarPermanen, 
-      timestamp: Date.now()
+    const scopedFarmers = macroPolygon
+      ? farmers.filter(farmer => {
+        const geometry = getFarmerGeometry(farmer);
+        const coordinate = geometry && getFarmerCoordinate(farmer, geometry);
+        return coordinate && isPointInsidePolygon(coordinate, macroPolygon);
+      })
+      : farmers;
+    const bufferMetrics = calculateBufferMetrics(scopedFarmers);
+    const audit = await ClusterSatelliteAudit.create({
+      workspace_id: workspaceId,
+      kopdes_id: req.isAdmin ? body.kopdes_id : req.user.id,
+      actor_id: req.user.id,
+      jumlah_petani: scopedFarmers.length,
+      jumlah_berhasil: completed,
+      jumlah_ditolak: rejected,
+      jumlah_anomali: anomalies.length,
+      ...bufferMetrics,
+      proyeksi_mingguan: [...weeklyMap.values()].map(week => ({
+        ...week,
+        luas_ha: Number(week.luas_ha.toFixed(2)),
+        proyeksi_tonase: Number(week.proyeksi_tonase.toFixed(3))
+      })),
+      anomali: anomalies
+    });
+    await ledger.appendAuditLog({
+      eventType: 'SATELLITE_CLUSTER_AUDIT_EXECUTED',
+      payload: {
+        audit_id: String(audit._id),
+        jumlah_petani: scopedFarmers.length,
+        jumlah_berhasil: completed,
+        jumlah_ditolak: rejected,
+        jumlah_anomali: anomalies.length,
+        memenuhi_buffer_28: bufferMetrics.memenuhi_buffer_28
+      },
+      actorId: req.user.id,
+      workspaceId
     });
 
-    // 8. SIMPAN KE DATABASE (Tercatat secara hukum di sistem)
-    petani.profil_lahan = {
-      ...petani.profil_lahan,
-      ndvi_score: finalNdvi,
-      agro_score_final: hasilScore.score,
-      agro_kategori: hasilScore.kategori,
-      land_cover_kode: landCoverKode,
-      gambar_sawah: urlGambarPermanen, 
-      last_verified: new Date(),
-      koordinat_verified: { lat, lng }
-    };
-    await petani.save();
-    
-    console.log("📦 Eksekusi Selesai. Menerbitkan Space-Verified Credit ke Dashboard.");
-
-    // Kirim Payload ke Frontend KUD
     res.json({
-      pesan: `✅ Space-Verified Credit diterbitkan. Lahan valid dan layak kontrak.`,
-      status_lahan: statusVegetasi,
-      ndvi: finalNdvi,
-      satelit: 'Sentinel-2 (ESA) & Cloudinary Storage',
-      land_cover_label: labelLandCover(landCoverKode),
-      agro_score: hasilScore.score,
-      kategori: hasilScore.kategori,
-      koordinat: { lat, lng },
-      gambar_sawah: urlGambarPermanen 
+      audit_id: String(audit._id),
+      workspace_id: workspaceId,
+      ...bufferMetrics,
+      jumlah_petani: scopedFarmers.length,
+      jumlah_berhasil: completed,
+      jumlah_ditolak: rejected,
+      jumlah_anomali: anomalies.length,
+      proyeksi_mingguan: audit.proyeksi_mingguan,
+      anomali,
+      hasil_petani: audited
     });
-
   } catch (error) {
-    console.error("💥 Fatal Error Space-Verified Engine:", error);
-    res.status(500).json({ pesan: 'Sistem inti kami mengalami gangguan komunikasi dengan ESA Sentinel.' });
+    if (error instanceof TypeError || error.name === 'ValidationError') {
+      return res.status(400).json({ pesan: 'Geometri audit klaster tidak valid.', error: error.message });
+    }
+    console.error('Gagal menjalankan audit satelit klaster:', error);
+    res.status(500).json({ pesan: 'Audit satelit klaster gagal diproses.', error: error.message });
   }
 });
 

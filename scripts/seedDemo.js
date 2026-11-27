@@ -7,7 +7,10 @@ const User = require('../models/User');
 const Escrow = require('../models/Escrow');
 const Jurnal = require('../models/Jurnal');
 const Lelang = require('../models/Lelang');
+const ForwardContract = require('../models/ForwardContract');
+const InputAllocation = require('../models/InputAllocation');
 const { DEFAULT_WORKSPACE_ID } = require('../utils/workspace');
+const { nextForwardContractNumber } = require('../services/forwardContractNumber.service');
 
 const connectDB = async () => {
   await mongoose.connect(process.env.MONGO_URI, {
@@ -39,6 +42,11 @@ const main = async () => {
 
   await connectDB();
 
+  await User.updateMany(
+    { role: { $in: ['kopdes', 'pembeli', 'kios', 'logistik'] } },
+    { $set: { role: 'kud' } }
+  );
+
   const petani = await upsertUser(
     { email: 'petani.demo@agrocelebes.local' },
     {
@@ -48,10 +56,11 @@ const main = async () => {
       role: 'petani',
       workspace_id: DEFAULT_WORKSPACE_ID,
       no_hp: '081234567801',
-      alamat: 'Kabupaten Bone, Sulawesi Selatan',
+      alamat: 'Desa Lawallu, Kabupaten Barru, Sulawesi Selatan',
       nama_perusahaan: '',
       koordinat_lokasi: { lat: -4.5454, lng: 120.3021 },
-      profil_lahan: { luas_lahan_ha: 2.5, status_lahan: 'belum diverifikasi', cuaca_score: 1.1 },
+      profil_lahan: { luas_lahan_ha: 7, status_lahan: 'belum diverifikasi', cuaca_score: 1.1 },
+      status_klaster: 'inti',
       isVerified: true
     }
   );
@@ -65,8 +74,8 @@ const main = async () => {
       role: 'kud',
       workspace_id: DEFAULT_WORKSPACE_ID,
       no_hp: '081234567802',
-      alamat: 'Kabupaten Soppeng, Sulawesi Selatan',
-      nama_perusahaan: 'KUD Agro Sejahtera',
+      alamat: 'Desa Lawallu, Kabupaten Barru, Sulawesi Selatan',
+      nama_perusahaan: 'Kopdes Desa Lawallu',
       isVerified: true
     }
   );
@@ -86,21 +95,6 @@ const main = async () => {
     }
   );
 
-  const kios = await upsertUser(
-    { email: 'kios.demo@agrocelebes.local' },
-    {
-      nama: 'Kios Demo',
-      email: 'kios.demo@agrocelebes.local',
-      password: 'DemoAkun123!',
-      role: 'kios',
-      workspace_id: DEFAULT_WORKSPACE_ID,
-      no_hp: '081234567804',
-      alamat: 'Kabupaten Gowa, Sulawesi Selatan',
-      nama_perusahaan: 'Kios Pupuk Makmur',
-      isVerified: true
-    }
-  );
-
   const admin = await upsertUser(
     { email: 'admin.demo@agrocelebes.local' },
     {
@@ -112,21 +106,6 @@ const main = async () => {
       no_hp: '081234567805',
       alamat: 'Makassar, Sulawesi Selatan',
       nama_perusahaan: 'AgroCelebes Admin',
-      isVerified: true
-    }
-  );
-
-  const logistik = await upsertUser(
-    { email: 'logistik.demo@agrocelebes.local' },
-    {
-      nama: 'Logistik Demo',
-      email: 'logistik.demo@agrocelebes.local',
-      password: 'DemoAkun123!',
-      role: 'logistik',
-      workspace_id: DEFAULT_WORKSPACE_ID,
-      no_hp: '081234567806',
-      alamat: 'Kabupaten Bone, Sulawesi Selatan',
-      nama_perusahaan: 'Mitra Logistik Demo',
       isVerified: true
     }
   );
@@ -163,7 +142,6 @@ const main = async () => {
         workspace_id: DEFAULT_WORKSPACE_ID,
         kud_id: kud._id,
         pabrik_id: pabrik._id,
-        kios_id: kios._id,
         komoditas: 'Gabah Premium Demo',
         tonase: 15,
         nilai_kontrak: 108000000,
@@ -190,21 +168,92 @@ const main = async () => {
     { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
   );
 
+  let forwardContract = await ForwardContract.findOne({
+    workspace_id: DEFAULT_WORKSPACE_ID,
+    kopdes_id: kud._id,
+    pabrik_id: pabrik._id,
+    dp_amount_rp: 32435000,
+    luas_inti_ha: 5.5,
+    luas_buffer_ha: 1.5,
+    kuota_ton: 30,
+    harga_dasar_kg: 6487,
+    status: { $in: ['draft', 'dp_uploaded', 'input_allocated', 'in_progress'] }
+  });
+  if (!forwardContract) {
+    forwardContract = await ForwardContract.create({
+      workspace_id: DEFAULT_WORKSPACE_ID,
+      nomor_kontrak: await nextForwardContractNumber(),
+      kopdes_id: kud._id,
+      pabrik_id: pabrik._id,
+      kuota_ton: 30,
+      harga_dasar_kg: 6487,
+      dp_amount_rp: 32435000,
+      luas_inti_ha: 5.5,
+      luas_buffer_ha: 1.5,
+      status: 'input_allocated',
+      total_alokasi_pupuk_rp: 1200000,
+      total_alokasi_upah_rp: 600000
+    });
+  } else {
+    if (forwardContract.status === 'draft' || forwardContract.status === 'dp_uploaded') {
+      forwardContract.status = 'input_allocated';
+    }
+    forwardContract.total_alokasi_pupuk_rp = 1200000;
+    forwardContract.total_alokasi_upah_rp = 600000;
+    await forwardContract.save();
+  }
+
+  const demoAllocations = [
+    {
+      jenis: 'saprotan_pupuk',
+      jumlah_rp: 1200000,
+      kuantitas_fisik: 30,
+      satuan: 'karung'
+    },
+    {
+      jenis: 'talangan_upah',
+      jumlah_rp: 600000,
+      kuantitas_fisik: 40,
+      satuan: 'jam'
+    }
+  ];
+  for (const allocation of demoAllocations) {
+    await InputAllocation.findOneAndUpdate(
+      {
+        workspace_id: DEFAULT_WORKSPACE_ID,
+        contract_id: forwardContract._id,
+        petani_id: petani._id,
+        jenis: allocation.jenis
+      },
+      {
+        $set: {
+          ...allocation,
+          workspace_id: DEFAULT_WORKSPACE_ID,
+          contract_id: forwardContract._id,
+          petani_id: petani._id,
+          status: 'allocated'
+        }
+      },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    );
+  }
+
   const counts = {
     users: await User.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID }),
     adminUsers: await User.countDocuments({ role: 'admin', workspace_id: null }),
     escrows: await Escrow.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID }),
     jurnals: await Jurnal.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID }),
-    lelangs: await Lelang.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID })
+    lelangs: await Lelang.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID }),
+    forwardContracts: await ForwardContract.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID }),
+    inputAllocations: await InputAllocation.countDocuments({ workspace_id: DEFAULT_WORKSPACE_ID })
   };
 
   console.log('Demo data seeded successfully.');
   console.log('Petani:', petani.email);
   console.log('KUD:', kud.email);
   console.log('Pabrik:', pabrik.email);
-  console.log('Kios:', kios.email);
-  console.log('Logistik:', logistik.email);
   console.log('Admin:', admin.email);
+  console.log('Forward Contract:', forwardContract.nomor_kontrak);
   console.log('Workspace record counts:', counts);
   // console.log('Produk demo:', product.nama_komoditas); // Dimatikan
 

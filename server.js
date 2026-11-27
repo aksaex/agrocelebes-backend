@@ -20,6 +20,9 @@ require('./models/User');
 require('./models/Escrow');
 require('./models/Lelang'); // Ditambahkan untuk inisialisasi model lelang
 require('./models/AuditLog'); // Ditambahkan untuk inisialisasi model audit
+require('./models/ForwardContract');
+require('./models/InputAllocation');
+require('./models/LogisticsTrip');
 
 // --- WAJIB UNTUK VERCEL: Agar rate limiter membaca IP asli user ---
 app.set('trust proxy', 1); 
@@ -80,21 +83,38 @@ app.use(async (req, res, next) => {
     next();
 });
 
-// --- ROUTES ---
-app.use('/api/auth', require('./routes/auth'));
-app.use('/api/user', require('./routes/user')); 
-app.use('/api/chat', require('./routes/chatbot'));
-app.use('/api/admin', require('./routes/admin'));
-app.use('/api/weather', require('./routes/weather'));
-app.use('/api/jurnal', require('./routes/jurnal'));
-app.use('/api/escrow', require('./routes/escrow'));
-app.use('/api/banding', require('./routes/banding'));
-app.use('/api/audit', require('./routes/audit'));
-app.use('/api/satellite', require('./routes/satellite'));
-app.use('/api/bank', require('./routes/bank'));
+const faseTahunPertamaDisabled = (req, res, next) => {
+    if (process.env.ENABLE_BANK_INSURANCE_INTEGRATION === 'true') return next();
+    return res.status(403).json({
+        pesan: 'Integrasi perbankan BPD/Jasindo dan lelang terbuka dinonaktifkan pada Fase Tahun ke-1 (Anti-Shadow Banking).'
+    });
+};
 
-// 🌟 RUTE BARU: BURSA LELANG B2B PABRIK
-app.use('/api/lelang', require('./routes/lelang'));
+const routeMounts = [
+    ['/auth', require('./routes/auth')],
+    ['/user', require('./routes/user')],
+    ['/chat', require('./routes/chatbot')],
+    ['/admin', require('./routes/admin')],
+    ['/weather', require('./routes/weather')],
+    ['/jurnal', require('./routes/jurnal')],
+    ['/escrow', require('./routes/escrow')],
+    ['/jurnal-tani/:id', require('./routes/jurnalTani')],
+    ['/banding', require('./routes/banding')],
+    ['/audit', require('./routes/audit')],
+    ['/satellite', require('./routes/satellite')],
+    ['/bank', require('./routes/bank'), faseTahunPertamaDisabled],
+    ['/contracts', require('./routes/contract')],
+    ['/logistics', require('./routes/logistics')],
+    ['/kios', require('./routes/kios')],
+    ['/upload', require('./routes/uploads')],
+    ['/uploads', require('./routes/uploads')],
+    ['/lelang', require('./routes/lelang'), faseTahunPertamaDisabled]
+];
+
+for (const [path, router, ...middleware] of routeMounts) {
+    app.use(`/api${path}`, ...middleware, router);
+    app.use(`/api/v1${path}`, ...middleware, router);
+}
 
 // --- HANDLING UNTUK LOCAL DEVELOPMENT ---
 if (process.env.NODE_ENV !== 'production') {
