@@ -29,8 +29,7 @@ const cookieOptions = {
 
 // --- KEAMANAN TINGKAT DEPAN (FAIL-SAFE) ---
 if (!process.env.JWT_SECRET) {
-    console.error("FATAL ERROR 🔴: JWT_SECRET tidak ditemukan di file .env!");
-    process.exit(1); 
+    console.warn("⚠️ JWT_SECRET tidak ditemukan; endpoint autentikasi tidak dapat menerbitkan atau memverifikasi sesi.");
 }
 // ------------------------------------------
 

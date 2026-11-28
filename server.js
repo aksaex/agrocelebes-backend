@@ -59,28 +59,43 @@ const limiter = rateLimit({
 app.use('/api', limiter);
 
 // --- KONEKSI MONGODB (Optimasi Serverless) ---
-let isConnected = false;
+let connectionPromise;
 
 const connectDB = async () => {
-    if (isConnected) return;
-
-    try {
-        const db = await mongoose.connect(process.env.MONGO_URI, {
+    if (mongoose.connection.readyState === 1) return mongoose.connection;
+    if (mongoose.connection.readyState === 2) return mongoose.connection.asPromise();
+    if (!process.env.MONGO_URI) {
+        throw new Error('MONGO_URI belum dikonfigurasi.');
+    }
+    if (!connectionPromise) {
+        connectionPromise = mongoose.connect(process.env.MONGO_URI, {
             maxPoolSize: 10,
             serverSelectionTimeoutMS: 5000,
             socketTimeoutMS: 45000,
             connectTimeoutMS: 10000,
+        }).then(() => {
+            console.log('✅ MongoDB Berhasil Terhubung');
+            return mongoose.connection;
+        }).catch(error => {
+            connectionPromise = null;
+            throw error;
         });
-        isConnected = db.connections[0].readyState;
-        console.log('✅ MongoDB Berhasil Terhubung');
-    } catch (err) {
-        console.error('❌ Gagal terhubung ke MongoDB:', err.message);
     }
+    return connectionPromise;
 };
 
+mongoose.connection.on('disconnected', () => {
+    connectionPromise = null;
+});
+
 app.use(async (req, res, next) => {
-    await connectDB();
-    next();
+    try {
+        await connectDB();
+        next();
+    } catch (error) {
+        console.error('❌ Gagal terhubung ke MongoDB:', error.message);
+        res.status(503).json({ pesan: 'Database sementara tidak tersedia. Coba lagi.' });
+    }
 });
 
 const faseTahunPertamaDisabled = (req, res, next) => {
@@ -117,7 +132,7 @@ for (const [path, router, ...middleware] of routeMounts) {
 }
 
 // --- HANDLING UNTUK LOCAL DEVELOPMENT ---
-if (process.env.NODE_ENV !== 'production') {
+if (!process.env.VERCEL && require.main === module) {
     const PORT = process.env.PORT || 5000;
     app.listen(PORT, () => console.log(`🚀 Server berjalan di port ${PORT}`));
 }

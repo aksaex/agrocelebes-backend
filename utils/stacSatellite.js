@@ -1,5 +1,4 @@
 const axios = require('axios');
-const { fromUrl } = require('geotiff');
 
 const STAC_SEARCH_URL = 'https://earth-search.aws.element84.com/v1/search';
 const STAC_TIMEOUT_MS = 10000;
@@ -195,6 +194,7 @@ async function readCogSample(href, coordinates) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), COG_TIMEOUT_MS);
   try {
+    const { fromUrl } = await import('geotiff');
     const tiff = await fromUrl(href, {}, controller.signal);
     const image = await tiff.getImage();
     const window = pixelWindow(image, coordinates);
