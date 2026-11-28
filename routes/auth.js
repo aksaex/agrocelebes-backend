@@ -2,11 +2,15 @@ const express = require('express');
 const bcrypt = require('bcryptjs'); 
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
+const { OAuth2Client } = require('google-auth-library');
 const User = mongoose.models.User || require('../models/User'); 
 const { verifikasiToken } = require('../middleware/authMiddleware');
 const sendEmail = require('../utils/sendEmail'); 
 const { normalizeRole, isValidRole } = require('../utils/roles');
 const { DEFAULT_WORKSPACE_ID, workspaceFilter } = require('../utils/workspace');
+const googleOAuthClient = process.env.GOOGLE_CLIENT_ID
+  ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID)
+  : null;
 
 // --- 1. IMPORT RATE LIMITER ---
 const rateLimit = require('express-rate-limit'); 
@@ -60,12 +64,38 @@ const registerLimiter = rateLimit({
 // =========================================================================
 router.post('/register', registerLimiter, async (req, res) => {
   try {
-    const { nama, email, password, role, no_hp, alamat, nama_perusahaan, koordinat_lokasi, profil_lahan } = req.body;
-    const normalizedRole = normalizeRole(role);
+    const body = req.body || {};
+    const {
+      nama,
+      email,
+      password,
+      no_hp,
+      alamat,
+      nama_perusahaan,
+      koordinat_lokasi,
+      profil_lahan
+    } = body;
+    const normalizedRole = normalizeRole(body.role || 'petani');
 
     if (!isValidRole(normalizedRole) || normalizedRole === 'admin') {
       return res.status(400).json({ pesan: 'Role tidak valid untuk registrasi publik.' });
     }
+
+    if (
+      typeof nama !== 'string' ||
+      nama.trim().length < 3 ||
+      typeof email !== 'string' ||
+      typeof password !== 'string' ||
+      typeof no_hp !== 'string' ||
+      !no_hp.trim()
+    ) {
+      return res.status(400).json({ pesan: 'Nama, email, kata sandi, dan nomor HP wajib diisi dengan benar.' });
+    }
+
+    const consentInput = body.explicit_consent;
+    const consentDisetujui = consentInput && typeof consentInput === 'object'
+      ? Boolean(consentInput.disetujui ?? true)
+      : Boolean(consentInput ?? true);
 
     // VALIDASI EMAIL SEDERHANA TAPI KETAT
     const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
@@ -82,7 +112,7 @@ router.post('/register', registerLimiter, async (req, res) => {
         'co.id', 'ac.id', 'sch.id', 'go.id'  // Domain Indonesia
     ];
 
-    const emailDomain = email.split('@')[1];
+    const emailDomain = email.split('@')[1].toLowerCase();
     const isValidDomain = validEmailDomains.some(domain => 
         emailDomain === domain || emailDomain.endsWith('.' + domain)
     );
@@ -102,14 +132,15 @@ router.post('/register', registerLimiter, async (req, res) => {
     }
 
     // Mengamankan dari NoSQL Injection dengan String(email)
-    const existingUser = await User.findOne({ email: String(email) });
+    const normalizedEmail = email.trim().toLowerCase();
+    const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
       return res.status(400).json({ pesan: 'Email sudah digunakan!' });
     }
 
     // INTEGRASI: SATPAM PENGECEK DUPLIKAT NOMOR HP SAAT DAFTAR MANUAL
     if (no_hp) {
-      const existingHp = await User.findOne({ no_hp: String(no_hp) });
+      const existingHp = await User.findOne({ no_hp: no_hp.trim() });
       if (existingHp) {
         return res.status(400).json({ pesan: 'Nomor HP sudah digunakan oleh akun lain!' });
       }
@@ -119,22 +150,38 @@ router.post('/register', registerLimiter, async (req, res) => {
     const hashedPassword = await bcrypt.hash(password, salt);
 
     const newUser = new User({
-      nama,
-      email,
+      nama: nama.trim(),
+      email: normalizedEmail,
       password: hashedPassword,
       role: normalizedRole,
-      no_hp,
+      no_hp: no_hp.trim(),
       alamat,
       nama_perusahaan: normalizedRole === 'petani' ? '' : nama_perusahaan,
       koordinat_lokasi,
       profil_lahan,
-      workspace_id: DEFAULT_WORKSPACE_ID
+      workspace_id: normalizedRole === 'admin' ? null : DEFAULT_WORKSPACE_ID,
+      explicit_consent: {
+        disetujui: consentDisetujui,
+        waktu: new Date(),
+        versi_kebijakan: 'UU-PDP-27-2022-v1'
+      }
     });
 
     await newUser.save();
     res.status(201).json({ pesan: 'Registrasi berhasil! Silakan login.' });
   } catch (error) {
-    res.status(500).json({ pesan: 'Terjadi kesalahan pada server', error: error.message });
+    if (error.code === 11000) {
+      const duplicateField = Object.keys(error.keyPattern || {})[0];
+      const pesan = duplicateField === 'no_hp'
+        ? 'Nomor HP sudah digunakan oleh akun lain!'
+        : 'Email sudah digunakan!';
+      return res.status(400).json({ pesan });
+    }
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ pesan: error.message || 'Data pendaftaran tidak valid.' });
+    }
+    console.error('Registration failed:', error);
+    res.status(500).json({ pesan: 'Terjadi kesalahan pada server saat memproses pendaftaran.' });
   }
 });
 
@@ -248,22 +295,53 @@ router.put('/profile', verifikasiToken, async (req, res) => {
 // =========================================================================
 router.post('/google', async (req, res) => {
     try {
-        const { access_token, role, no_hp, alamat, nama_perusahaan, koordinat_lokasi, profil_lahan } = req.body; 
+        const {
+          access_token,
+          id_token,
+          role,
+          no_hp,
+          alamat,
+          nama_perusahaan,
+          koordinat_lokasi,
+          profil_lahan
+        } = req.body;
 
-        if (!access_token) {
-            return res.status(400).json({ pesan: 'Access token tidak ditemukan dari Google' });
+        if (!access_token && !id_token) {
+            return res.status(400).json({ pesan: 'Token Google tidak ditemukan.' });
         }
 
-        const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        let googleProfile;
+        if (id_token) {
+          if (!googleOAuthClient) {
+            return res.status(503).json({ pesan: 'Login Google dengan ID token belum dikonfigurasi di server.' });
+          }
+          const ticket = await googleOAuthClient.verifyIdToken({
+            idToken: id_token,
+            audience: process.env.GOOGLE_CLIENT_ID
+          });
+          const payload = ticket.getPayload();
+          googleProfile = {
+            email: payload.email,
+            name: payload.name,
+            picture: payload.picture
+          };
+        } else {
+          const googleRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
             headers: { Authorization: `Bearer ${access_token}` }
-        });
-        
-        if (!googleRes.ok) throw new Error('Gagal mengambil data dari Google');
-        const payload = await googleRes.json();
-        const { email, name, picture } = payload; 
+          });
+          if (!googleRes.ok) {
+            return res.status(401).json({ pesan: 'Token akses Google tidak valid atau kedaluwarsa.' });
+          }
+          googleProfile = await googleRes.json();
+        }
+
+        const { email, name, picture } = googleProfile;
+        if (typeof email !== 'string' || !email.trim()) {
+          return res.status(401).json({ pesan: 'Google tidak mengembalikan alamat email yang valid.' });
+        }
 
         // Mengamankan dari NoSQL Injection dengan String(email)
-        let user = await User.findOne({ email: String(email) });
+        let user = await User.findOne({ email: email.trim().toLowerCase() });
 
         if (!user && !role) {
             return res.json({
@@ -297,7 +375,7 @@ router.post('/google', async (req, res) => {
 
             user = new User({
                 nama: name,
-                email: email,
+                email: email.trim().toLowerCase(),
                 password: hashedPassword,
                 role: normalizedRole,
                 no_hp: no_hp || randomHp, // Menggunakan nomor acak unik jika tidak dikirim dari FE
@@ -311,8 +389,22 @@ router.post('/google', async (req, res) => {
         }
 
         const normalizedUserRole = normalizeRole(user.role);
+        if (!isValidRole(normalizedUserRole)) {
+          return res.status(403).json({ pesan: 'Peran akun Google tidak valid. Hubungi administrator.' });
+        }
+        const normalizedWorkspaceId = normalizedUserRole === 'admin'
+          ? null
+          : (user.workspace_id || DEFAULT_WORKSPACE_ID);
+        if (
+          user.role !== normalizedUserRole ||
+          user.workspace_id !== normalizedWorkspaceId
+        ) {
+          user.role = normalizedUserRole;
+          user.workspace_id = normalizedWorkspaceId;
+          await user.save();
+        }
         const jwtToken = jwt.sign(
-            { id: user._id, role: normalizedUserRole, workspace_id: user.workspace_id || null },
+            { id: user._id, role: normalizedUserRole, workspace_id: normalizedWorkspaceId },
             process.env.JWT_SECRET,
             { expiresIn: '7d' } 
         );
@@ -331,7 +423,7 @@ router.post('/google', async (req, res) => {
                 no_hp: user.no_hp, 
                 alamat: user.alamat,
                 nama_perusahaan: user.nama_perusahaan,
-                workspace_id: user.workspace_id || null
+                workspace_id: normalizedWorkspaceId
             }
         });
 
